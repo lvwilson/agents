@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import os
 
+from ..tools.parser import deduplicate_phase_commands
+
 from ..llm_backend import (
     LLMBackend,
     StreamHandler,
@@ -171,10 +173,16 @@ class OpenAIBackend(LLMBackend):
                 native = msg.get("reasoning_context") or {}
                 if (model is not None and native.get("format") == "openai_responses"
                         and native.get("model") == model):
-                    messages.extend(
+                    native_items = [
                         dict(item) for item in native.get("data", [])
-                        if isinstance(item, dict) and item.get("type") == "reasoning"
-                    )
+                        if isinstance(item, dict)
+                        and item.get("type") in {"reasoning", "message"}
+                    ]
+                    messages.extend(native_items)
+                    if any(item.get("type") == "message" for item in native_items):
+                        # Replay the original ordered messages, not the execution
+                        # view with echoed commands removed. Keep phase values.
+                        continue
                 items = _to_text_items(parts, "output_text")
             elif role == "system":
                 items = _to_text_items(parts, "input_text")
@@ -285,7 +293,8 @@ class OpenAIBackend(LLMBackend):
             collected_text = ""
             usage = None
             completed = None
-            reasoning_items = []
+            output_items = []
+            last_text_index = None
             in_reasoning = False
 
             for event in stream:
@@ -311,12 +320,18 @@ class OpenAIBackend(LLMBackend):
                         in_reasoning = False
                     text = event.delta
                     if text:
+                        index = getattr(event, "output_index", None)
+                        if (collected_text and index is not None
+                                and last_text_index is not None and index != last_text_index):
+                            sh.on_stream_token("\n\n")
+                            collected_text += "\n\n"
                         sh.on_stream_token(text)
                         collected_text += text
+                        last_text_index = index
                 elif event.type == "response.output_item.done":
                     item = getattr(event, "item", None)
-                    if getattr(item, "type", None) == "reasoning":
-                        reasoning_items.append(item)
+                    if getattr(item, "type", None) in {"reasoning", "message"}:
+                        output_items.append(item)
                     elif getattr(item, "type", None) == "function_call":
                         self._pending_tool_calls.append((
                             getattr(item, "name", "?") or "?",
@@ -336,13 +351,16 @@ class OpenAIBackend(LLMBackend):
             # confirms it. A dropped/failed stream cannot supply signatures.
             if completed is not None and collected_text:
                 output = getattr(completed, "output", None)
-                items = output if output is not None else reasoning_items
+                items = output if output is not None else output_items
                 native = [
                     item.model_dump(mode="json", exclude_none=True)
                     for item in items
-                    if getattr(item, "type", None) == "reasoning"
+                    if getattr(item, "type", None) in {"reasoning", "message"}
                     and hasattr(item, "model_dump")
                 ]
+                assistant_items = [item for item in native if item.get("type") == "message"]
+                if assistant_items:
+                    collected_text = deduplicate_phase_commands(assistant_items)
                 if native:
                     self.last_reasoning_context = {
                         "format": "openai_responses", "model": self.model,

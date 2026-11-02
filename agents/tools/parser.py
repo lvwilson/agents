@@ -69,6 +69,49 @@ def process_slice(content):
 CommandInfo = namedtuple('CommandInfo', ['command', 'arguments', 'backtick_content'])
 
 
+def deduplicate_phase_commands(messages):
+    """Flatten Responses assistant messages, removing cross-phase command echoes.
+
+    Only identical name/arguments/raw-payload triples in different explicit
+    phases of this response are suppressed. Prose and repeats within one phase
+    are retained; callers must not reuse state across responses. Original
+    messages are never mutated (they must be replayed with their phases intact).
+    """
+    seen = {}
+    texts = []
+    command_re = re.compile(r"^Command: (\S+)[ \t]*(.*)$", re.MULTILINE)
+    payload_re = re.compile(r"\r?\n`````(?:[\w#\+\-]+)?\s*(.*?)`````", re.DOTALL)
+    for message in messages:
+        phase = message.get("phase")
+        text = "".join(
+            part.get("text", "") for part in message.get("content", [])
+            if part.get("type") == "output_text"
+        )
+        removals = []
+        cursor = 0
+        for match in command_re.finditer(text):
+            if match.start() < cursor:
+                continue  # Command-looking lines inside a tool payload are data.
+            payload = payload_re.match(text, match.end())
+            end = payload.end() if payload else match.end()
+            cursor = end
+            key = (
+                match.group(1).lower(), match.group(2),
+                payload.group(0) if payload else None,
+            )
+            if phase in {"commentary", "final_answer"}:
+                if key in seen and seen[key] != phase:
+                    removals.append((match.start(), end))
+                else:
+                    seen.setdefault(key, phase)
+        for start, end in reversed(removals):
+            text = text[:start] + text[end:]
+        if text:
+            texts.append(text)
+    # A message boundary must not glue a command onto preceding prose.
+    return "\n\n".join(texts)
+
+
 def concise_representation(input_string, max_chars):
     """Truncate a string to max_chars, showing start and end with ellipsis."""
     if len(input_string) <= max_chars:

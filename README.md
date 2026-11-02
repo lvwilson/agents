@@ -620,6 +620,18 @@ Replay is restricted to the matching model and wire format. Failed, interrupted,
 and unfinished streams do not publish replay data. Native function calls remain
 logging-only; this harness executes textual `Command:` lines.
 
+OpenAI Responses assistant messages retain their original order and `phase`
+(`commentary` or `final_answer`) when replayed, even without reasoning items.
+Neither phase is ignored. For execution, an identical textual command repeated
+across those phases **within one response** runs only at its first occurrence.
+Matching includes the command name, arguments, and exact payload block; changed
+arguments or payloads are not collapsed. Prose, unique final-answer commands,
+repeats within one phase, and commands in later responses remain intact.
+The streaming display shows the original provider text, including any echoes;
+the command parser receives the deduplicated view. This is not global
+exactly-once execution or a guard against retries across separate turns.
+See [OpenAI's phase guidance](https://developers.openai.com/api/docs/guides/reasoning?api-mode=responses#phase-parameter).
+
 For **Strata or another local OpenAI-compatible server**, explicitly opt in:
 
 ```bash
