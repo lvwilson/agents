@@ -11,8 +11,9 @@ import sys
 from dataclasses import dataclass
 
 from rich.console import Console
+from rich.live import Live
+from rich.text import Text
 from rich.panel import Panel
-from rich.markup import escape
 from rich.rule import Rule
 from rich.theme import Theme
 
@@ -296,13 +297,48 @@ def print_summary(cost, steps, elapsed, compute_budget, peak_context_tokens=0,
     )
 
 
+_command_status_live = None
+_command_output_ends_line = True
+
+
 def print_command_status(name, success=None):
-    """Render harness execution feedback to /dev/tty (stderr when headless)."""
-    icon, style = ("…", "info") if success is None else (
-        ("✓", "success") if success else ("✗", "error")
-    )
-    prefix = "\n" if success is None else ""
-    safe_console_print(f"{prefix}  {icon} {escape(name)}", style=style)
+    """Keep one command line, adding its outcome when execution finishes."""
+    global _command_status_live, _command_output_ends_line
+    line = Text(f"  → {name}", style="info")
+    if success is None:
+        _command_output_ends_line = True
+        _command_status_live = Live(
+            line, console=_get_console(), auto_refresh=False,
+            redirect_stdout=False, redirect_stderr=False,
+        )
+        _command_status_live.start(refresh=True)
+        return
+
+    line.append(" ✓" if success else " ✗",
+                style="success" if success else "error")
+    live, _command_status_live = _command_status_live, None
+    if live is None:
+        _get_console().print(line)
+    else:
+        try:
+            if not _command_output_ends_line:
+                live.console.print()
+            live.update(line)
+        finally:
+            live.stop()
+            if not live.console.is_terminal:
+                live.console.print()
+
+
+def _print_command_output(data):
+    """Print shell output above a live command line; report if handled."""
+    global _command_output_ends_line
+    if _command_status_live is None:
+        return False
+    _get_console().print(Text(data), end="", soft_wrap=True)
+    if data:
+        _command_output_ends_line = data.endswith(("\n", "\r"))
+    return True
 
 
 def print_completion_result(completion, success):

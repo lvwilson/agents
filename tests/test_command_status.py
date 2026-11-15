@@ -139,14 +139,51 @@ def test_feedback_failure_does_not_prevent_execution():
     assert result == ("contents\n", [])
 
 
-@pytest.mark.parametrize("status,mark", [(None, "…"), (True, "✓"), (False, "✗")])
-def test_ui_renders_literal_name_on_console_not_stdout(status, mark, capsys):
+@pytest.mark.parametrize("success,mark", [(True, "✓"), (False, "✗")])
+def test_ui_renders_one_literal_command_line_not_stdout(success, mark, capsys):
     output = io.StringIO()
     console = Console(file=output, color_system=None, theme=ui.agent_theme)
     with mock.patch.object(ui, "_get_console", return_value=console):
-        ui.print_command_status("tool[red]", status)
-    assert output.getvalue().strip() == f"{mark} tool[red]"
+        ui.print_command_status("tool[red]")
+        ui.print_command_status("tool[red]", success)
+    assert output.getvalue() == f"  → tool[red] {mark}\n"
     assert capsys.readouterr().out == ""
+    assert ui._command_status_live is None
+
+
+def test_ui_queued_commands_each_get_one_line():
+    output = io.StringIO()
+    console = Console(file=output, color_system=None, theme=ui.agent_theme)
+    with mock.patch.object(ui, "_get_console", return_value=console):
+        for name, success in [("read_file", True), ("unknown", False)]:
+            ui.print_command_status(name)
+            ui.print_command_status(name, success)
+    assert output.getvalue() == "  → read_file ✓\n  → unknown ✗\n"
+
+
+def test_ui_terminal_shows_pending_then_colored_result():
+    output = io.StringIO()
+    console = Console(file=output, force_terminal=True, color_system="standard",
+                      theme=ui.agent_theme)
+    with mock.patch.object(ui, "_get_console", return_value=console):
+        ui.print_command_status("read_file")
+        pending = output.getvalue()
+        assert "read_file" in pending
+        assert "✓" not in pending
+        ui.print_command_status("read_file", True)
+    assert "✓" in output.getvalue()
+    assert "\x1b[92m" in output.getvalue()
+
+
+def test_ui_streamed_output_precedes_completed_status():
+    output = io.StringIO()
+    console = Console(file=output, color_system=None, theme=ui.agent_theme)
+    with mock.patch.object(ui, "_get_console", return_value=console):
+        ui.print_command_status("run_console_command")
+        assert ui._print_command_output("literal [red]output\n")
+        ui.print_command_status("run_console_command", True)
+    assert output.getvalue() == "literal [red]output\n  → run_console_command ✓\n"
+    assert not ui._print_command_output("not handled")
 
 
 @pytest.mark.parametrize("failure", [False, True])
@@ -189,3 +226,15 @@ def test_successful_output_with_error_line_is_not_failure():
                            return_value="file written\nError: content in diff"):
         _, events = execute("Command: write_file a")
     assert events[-1] == ("write_file", True)
+
+
+def test_real_shell_output_without_newline_keeps_status_separate():
+    output = io.StringIO()
+    console = Console(file=output, color_system=None, theme=ui.agent_theme)
+    with mock.patch.object(ui, "_get_console", return_value=console):
+        result = parser.process_content(
+            'Command: run_console_command "printf hello"',
+            on_command_status=ui.print_command_status,
+        )
+    assert result == ("hello\n", [])
+    assert output.getvalue() == "hello\n  → run_console_command ✓\n"

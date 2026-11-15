@@ -28,9 +28,12 @@ The tooling layer knows nothing about Claude, conversation history, or budgets.
 
 ### Command execution feedback
 
-The harness prints `… command_name` when execution starts, then a green
-`✓ command_name` on completion or a red `✗ command_name` on failure. Queued
-commands are reported individually, in execution order. This feedback comes
+The harness displays one compact line per command: `→ command_name ✓` on
+success or `→ command_name ✗` on failure. In an interactive terminal, the arrow
+and command name appear immediately, then a green tick or red cross is added
+when execution finishes. Streamed shell output stays above the status line.
+Non-interactive logs retain only the completed line. Queued commands are
+reported individually, in execution order. This feedback comes
 from the harness, not from model-written status text, and goes to `/dev/tty`
 (or stderr when no terminal is available), leaving stdout and model-visible
 tool results unchanged.

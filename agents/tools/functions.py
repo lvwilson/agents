@@ -124,8 +124,10 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
                     data = raw.decode("utf-8")
                 except UnicodeDecodeError:
                     data = raw.decode("latin-1")
-                _get_tty().write(data)
-                _get_tty().flush()
+                from .. import ui
+                if not ui._print_command_output(data):
+                    _get_tty().write(data)
+                    _get_tty().flush()
                 output_list.append(data)
         except OSError:
             pass
