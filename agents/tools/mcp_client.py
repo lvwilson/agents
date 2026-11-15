@@ -199,7 +199,12 @@ class MCPManager:
         structured = getattr(result, "structuredContent", None)
         if structured:
             parts.append("structured: " + json.dumps(structured, default=str))
-        return ("\n".join(parts) if parts else "ok"), images
+        from .outcomes import ToolOutput
+        return (
+            ToolOutput("\n".join(parts) if parts else "ok",
+                       not getattr(result, "isError", False)),
+            images,
+        )
 
     def shutdown(self):
         """Disconnect all servers and stop their event loops."""

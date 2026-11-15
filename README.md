@@ -26,6 +26,22 @@ The boundary between the reasoning and tooling layers is three functions:
 
 The tooling layer knows nothing about Claude, conversation history, or budgets.
 
+### Command execution feedback
+
+The harness prints `… command_name` when execution starts, then a green
+`✓ command_name` on completion or a red `✗ command_name` on failure. Queued
+commands are reported individually, in execution order. This feedback comes
+from the harness, not from model-written status text, and goes to `/dev/tty`
+(or stderr when no terminal is available), leaving stdout and model-visible
+tool results unchanged.
+
+Shell commands use their exit status, including silent nonzero exits. Explicit
+tool failures, planning-mode blocks, and partial find-and-replace failures also
+show a cross. Legacy tools without explicit outcome metadata use their error
+message conventions; a check means the tool completed without a reported
+failure, not that its output or the overall task was independently verified.
+`end_session` is a control directive and does not receive an execution mark.
+
 ## Design Philosophy
 
 - **Model Agnostic** — Supports multiple LLM providers (Anthropic, OpenAI, Cerebras, Gemini, DeepSeek, Kimi, MiniMax) and local models out of the box. Providers are lazy-loaded, so you only need the SDKs for the models you actually use.

@@ -73,6 +73,7 @@ from .loop_detector import (
     LoopGuardedStreamHandler,
 )
 from .ui import (
+    print_command_status,
     confirm_unresolved_model,
     RichStreamHandler,
     print_banner,
@@ -1594,6 +1595,7 @@ class Agent:
 
         command_response, image_media_tuple_array = process_content(
             response,
+            on_command_status=print_command_status,
             blocked_commands=(PLANNING_MODE_BLOCKED_COMMANDS
                               if self.planning_mode else None),
         )

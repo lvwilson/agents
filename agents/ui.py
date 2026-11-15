@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.markup import escape
 from rich.rule import Rule
 from rich.theme import Theme
 
@@ -293,6 +294,15 @@ def print_summary(cost, steps, elapsed, compute_budget, peak_context_tokens=0,
         output_rate_tokens_per_sec=output_rate_tokens_per_sec,
         cost_per_hour=cost_per_hour,
     )
+
+
+def print_command_status(name, success=None):
+    """Render harness execution feedback to /dev/tty (stderr when headless)."""
+    icon, style = ("…", "info") if success is None else (
+        ("✓", "success") if success else ("✗", "error")
+    )
+    prefix = "\n" if success is None else ""
+    safe_console_print(f"{prefix}  {icon} {escape(name)}", style=style)
 
 
 def print_completion_result(completion, success):

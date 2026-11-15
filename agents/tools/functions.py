@@ -16,6 +16,8 @@ import subprocess
 import sys
 import threading
 
+from .outcomes import ToolOutput
+
 from . import code_scissors
 from . import codemanipulator
 from . import findreplace
@@ -130,6 +132,7 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
 
     try:
         output = []
+        success = False
         try:
             master_fd, slave_fd = pty.openpty()
             # Use backtick content as the command if provided (multi-line
@@ -158,7 +161,7 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
 
             output_thread = threading.Thread(target=_read_output, args=(master_fd, output))
             output_thread.start()
-            _process.wait()
+            success = _process.wait() == 0
             output_thread.join()
             os.close(master_fd)
         except KeyboardInterrupt:
@@ -166,11 +169,11 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
 
         _process = None
         combined_output = "".join(output)
-        return combined_output if combined_output else "ok"
+        return ToolOutput(combined_output if combined_output else "ok", success)
     except subprocess.CalledProcessError as e:
-        return f"An error occurred: {e.stderr}"
+        return ToolOutput(f"An error occurred: {e.stderr}", False)
     except Exception as e:
-        return f"An error occurred: {str(e)}"
+        return ToolOutput(f"An error occurred: {str(e)}", False)
 
 
 # ── Backend defaults ────────────────────────────────────────────────
@@ -210,8 +213,8 @@ def read_file(file_path):
     """
     content, err = _read_file_safe(file_path)
     if err:
-        return err
-    return content
+        return ToolOutput(err, False)
+    return ToolOutput(content)
 
 
 def write_file(file_path, code):
@@ -231,7 +234,7 @@ def write_file(file_path, code):
     if existing:
         original_content, err = _read_file_safe(file_path)
         if err:
-            return err
+            return ToolOutput(err, False)
     else:
         original_content = ""
 
@@ -239,7 +242,7 @@ def write_file(file_path, code):
         with open(file_path, "w") as f:
             f.write(code)
     except Exception as e:
-        return f"{file_path} write error: {e}"
+        return ToolOutput(f"{file_path} write error: {e}", False)
 
     if existing and original_content:
         added = removed = 0
@@ -264,7 +267,7 @@ def append_to_file(file_path, log_message):
     """
     original_content, err = _read_file_safe(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
 
     original_length = len(original_content)
 
@@ -283,7 +286,7 @@ def append_to_file(file_path, log_message):
         return (f"{file_path} successfully appended. Original length: {original_length}, "
                 f"New length: {new_length}.\n\nDiff:\n{diff}")
     except Exception as e:
-        return f"{file_path} append error: {e}"
+        return ToolOutput(f"{file_path} append error: {e}", False)
 
 
 # ── Find-and-replace tool ──────────────────────────────────────────
@@ -295,7 +298,7 @@ def find_and_replace(file_path, command):
     """
     original_content, err = _read_file_safe(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
 
     result = findreplace.validated_find_replace(original_content, command)
     modified_content = result.content
@@ -305,7 +308,7 @@ def find_and_replace(file_path, command):
     if result.errors:
         feedback += "\n" + "\n".join(result.errors)
     if modified_content == original_content:
-        return f"{file_path} unchanged.\n{feedback}"
+        return ToolOutput(f"{file_path} unchanged.\n{feedback}", not result.errors)
 
     diff = "\n".join(difflib.unified_diff(
         original_content.splitlines(), modified_content.splitlines(),
@@ -315,10 +318,10 @@ def find_and_replace(file_path, command):
     try:
         with open(file_path, "w") as f:
             f.write(modified_content)
-        return f"{file_path} successfully written.\n{feedback}\n\nDiff:\n{diff}"
+        return ToolOutput(f"{file_path} successfully written.\n{feedback}\n\nDiff:\n{diff}", not result.errors)
     except Exception as e:
         errors = "\n".join(result.errors)
-        return f"{file_path} write error: {e}\nValidation errors:\n{errors or 'none'}"
+        return ToolOutput(f"{file_path} write error: {e}\nValidation errors:\n{errors or 'none'}", False)
 
 
 # ── Code-scissors (line-based insert/replace) ──────────────────────
@@ -335,41 +338,41 @@ def _write_or_error(file_path, content):
             f.write(content)
         return f"{file_path} successfully written."
     except Exception as e:
-        return f"{file_path} write error: {e}"
+        return ToolOutput(f"{file_path} write error: {e}", False)
 
 
 def insert_text_after_matching_line(file_path, line, new_code):
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     return _write_or_error(file_path, code_scissors.insert_after(source, line, new_code))
 
 
 def insert_text_before_matching_line(file_path, line, new_code):
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     return _write_or_error(file_path, code_scissors.insert_before(source, line, new_code))
 
 
 def replace_text_before_matching_line(file_path, line, new_code):
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     return _write_or_error(file_path, code_scissors.replace_before(source, line, new_code))
 
 
 def replace_text_after_matching_line(file_path, line, new_code):
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     return _write_or_error(file_path, code_scissors.replace_after(source, line, new_code))
 
 
 def replace_text_between_matching_lines(file_path, line1, line2, new_code):
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     return _write_or_error(file_path, code_scissors.replace_between(source, line1, line2, new_code))
 
 
@@ -379,56 +382,56 @@ def read_code_signatures_and_docstrings(file_path):
     """Return function/class signatures and docstrings from *file_path*."""
     source, err = _read_file_safe(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     try:
         return codemanipulator.get_signatures_and_docstrings(source)
     except Exception as e:
-        return f"{file_path} parse error: {e}"
+        return ToolOutput(f"{file_path} parse error: {e}", False)
 
 
 def replace_docstring_at_address(file_path, address, new_docstring):
     """Replace the docstring at *address* inside *file_path*."""
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     source = codemanipulator.change_docstring(source, address, new_docstring)
     try:
         return codemanipulator.write_code(file_path, source)
     except Exception as e:
-        return f"{file_path} write error: {e}"
+        return ToolOutput(f"{file_path} write error: {e}", False)
 
 
 def read_code_at_address(file_path, address):
     """Return the source code at *address* inside *file_path*."""
     source, err = _read_file_safe(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     try:
         return codemanipulator.read_code_at_address(source, address)
     except Exception as e:
-        return f"{file_path} parse error: {e}"
+        return ToolOutput(f"{file_path} parse error: {e}", False)
 
 
 def replace_code_at_address(file_path, address, new_code):
     """Replace the code at *address* inside *file_path* with *new_code*."""
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     try:
         source = codemanipulator.replace_code(source, address, new_code)
     except Exception as e:
-        return f"{file_path} replace error: {e}"
+        return ToolOutput(f"{file_path} replace error: {e}", False)
     try:
         return codemanipulator.write_code(file_path, source)
     except Exception as e:
-        return f"{file_path} write error: {e}"
+        return ToolOutput(f"{file_path} write error: {e}", False)
 
 
 def add_code_after_address(file_path, address, new_code):
     """Add *new_code* after *address* inside *file_path*."""
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     source = codemanipulator.insert_code_after(source, address, new_code)
     return _write_or_error(file_path, source)
 
@@ -437,7 +440,7 @@ def add_code_before_address(file_path, address, new_code):
     """Add *new_code* before *address* inside *file_path*."""
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     source = codemanipulator.insert_code_before(source, address, new_code)
     return _write_or_error(file_path, source)
 
@@ -446,7 +449,7 @@ def remove_code_at_address(file_path, address):
     """Remove the code at *address* inside *file_path*."""
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     source = codemanipulator.remove_code(source, address)
     return _write_or_error(file_path, source)
 
@@ -565,7 +568,7 @@ def web_search(query, max_results=None):
             search = DDGS()
         results = list(search.text(query, max_results=n))
     except Exception as e:
-        return f"Search error: {e}"
+        return ToolOutput(f"Search error: {e}", False)
 
     if not results:
         return f"No results found for: {query}"

@@ -18,6 +18,7 @@ from collections import namedtuple
 from PIL import Image, UnidentifiedImageError
 
 from . import functions
+from .outcomes import ToolOutput, succeeded
 
 
 def split_preserving_quotes(s):
@@ -202,7 +203,7 @@ def filter_content(content):
     return content
 
 
-def process_content(content, blocked_commands=None):
+def process_content(content, blocked_commands=None, on_command_status=None):
     """Parse and execute all commands from LLM output.
 
     An explicit ``end_session`` command is never dispatched: on its own
@@ -212,6 +213,8 @@ def process_content(content, blocked_commands=None):
 
     Args:
         content: The raw LLM output text.
+        on_command_status: Optional callback(name, success). ``None`` means
+            starting; True/False means complete/failed. Never changes tool output.
         blocked_commands: Optional iterable of command names to reject.
             Blocked commands — including one wrapped in ``deep_read`` —
             return a BLOCKED notice instead of executing.  Used by
@@ -252,94 +255,127 @@ def process_content(content, blocked_commands=None):
         return "End.", []
 
     for command in commands:
-        # Planning-mode guard: reject blocked commands, looking through
-        # the deep_read wrapper (otherwise deep_read write_file … would
-        # bypass the guard).
-        blocked_name = command.command
-        if command.command == "deep_read":
-            inner_args = split_preserving_quotes(command.arguments)
-            if inner_args:
-                blocked_name = inner_args[0]
-        if blocked_commands and blocked_name.lower() in blocked_commands:
-            command_response = (
-                f"[BLOCKED: planning mode] {blocked_name.lower()} changes "
-                "state and is not allowed in planning mode. Produce your "
-                "plan as visible text and, when it is ready, ask to "
-                "continue with 'Command: request_approval'.\n"
-            )
-            response += command_response
-            continue
-        if command.command == "view_image":
-            command_response, image_array = _view_images(command.arguments)
-            for image_mediatype_tuple in image_array:
-                image_data_tuple_array.append(image_mediatype_tuple)
-        elif command.command == "create_image":
-            args = split_preserving_quotes(command.arguments)
-            command_response, image_array = _create_image(*args)
-            for image_mediatype_tuple in image_array:
-                image_data_tuple_array.append(image_mediatype_tuple)
-        elif command.command == "view_page":
-            result = _execute_command(command.command, command.arguments, command.backtick_content)
-            if isinstance(result, tuple):
-                command_response, screenshot_path = result
-                if screenshot_path and os.path.exists(screenshot_path):
-                    image_base64, media_type = _load_and_resize_image(screenshot_path)
-                    if media_type:
-                        image_data_tuple_array.append((image_base64, media_type))
-                    else:
-                        # image_base64 contains the error message when media_type is None
-                        command_response = (command_response or "") + f"\n[Screenshot load failed: {image_base64}]"
-                command_response = (command_response or "ok") + "\n"
-            else:
-                command_response = (result or "ok") + "\n"
-        elif command.command == "mcp_call":
-            result = _execute_command(command.command, command.arguments, command.backtick_content)
-            if isinstance(result, tuple):
-                command_response, images = result
-                for image_b64, media_type in (images or []):
-                    if media_type not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
-                        command_response = (command_response or "") + f"\n[Unsupported image type: {media_type}]"
-                        continue
-                    try:
-                        raw = base64.b64decode(image_b64)
-                    except Exception as e:
-                        command_response = (command_response or "") + f"\n[Image decode failed: {e}]"
-                        continue
-                    resized_b64, ok_type = _resize_image_bytes(raw)
-                    if ok_type:
-                        image_data_tuple_array.append((resized_b64, ok_type))
-                    else:
-                        command_response = (command_response or "") + f"\n[Image resize failed: {resized_b64}]"
-                command_response = (command_response or "ok") + "\n"
-            else:
-                command_response = (result or "ok") + "\n"
-        elif command.command == "deep_read":
-            # deep_read wraps another command, bypassing truncation
-            inner_result = _execute_command(
-                command.arguments, None, command.backtick_content, truncate=False
-            )
-            if isinstance(inner_result, tuple):
-                # e.g. view_page returns (text, screenshot_path) — keep
-                # only the text part for the deep_read response.
-                inner_result = inner_result[0] if inner_result else None
-            if not isinstance(inner_result, str):
-                inner_result = str(inner_result) if inner_result is not None else "ok"
-            command_response = (inner_result or "ok") + "\n"
-        else:
-            result = _execute_command(command.command, command.arguments, command.backtick_content)
-            # Defensive: a tool without a dedicated branch that returns a
-            # tuple (e.g. (text, images)) would otherwise crash on
-            # tuple + "\n".  Use the text part only.
-            if isinstance(result, tuple):
-                result = result[0] if result and isinstance(result[0], str) else None
-            command_response = (result or "ok") + "\n"
-            if command.command == "run_console_command":
-                limit = 10000
-                if len(command_response) >= limit:
-                    concise_command_response = concise_representation(command_response, limit)
-                    command_response = f"Truncating command response to {limit} characters...\n" + concise_command_response
-        response += command_response
+        _notify_command_status(on_command_status, command.command, None)
+        try:
+            text, images, success = _process_command(command, blocked_commands)
+        except BaseException:
+            _notify_command_status(on_command_status, command.command, False)
+            raise
+        _notify_command_status(on_command_status, command.command, success)
+        response += text
+        image_data_tuple_array.extend(images)
     return reject_prefix + response, image_data_tuple_array
+
+
+def _notify_command_status(callback, name, success):
+    """Display failures must never prevent execution or change its result."""
+    if callback is not None:
+        try:
+            callback(name, success)
+        except Exception:
+            pass
+
+
+def _process_command(command, blocked_commands):
+    """Execute one command, preserving its outcome before text normalisation."""
+    image_data_tuple_array = []
+    # Planning-mode guard: reject blocked commands, looking through
+    # the deep_read wrapper (otherwise deep_read write_file … would
+    # bypass the guard).
+    blocked_name = command.command
+    if command.command == "deep_read":
+        inner_args = split_preserving_quotes(command.arguments)
+        if inner_args:
+            blocked_name = inner_args[0]
+    if blocked_commands and blocked_name.lower() in blocked_commands:
+        command_response = (
+            f"[BLOCKED: planning mode] {blocked_name.lower()} changes "
+            "state and is not allowed in planning mode. Produce your "
+            "plan as visible text and, when it is ready, ask to "
+            "continue with 'Command: request_approval'.\n"
+        )
+        return command_response, [], False
+    success = True
+    if command.command == "view_image":
+        command_response, image_array = _view_images(command.arguments)
+        success = succeeded(command_response)
+        for image_mediatype_tuple in image_array:
+            image_data_tuple_array.append(image_mediatype_tuple)
+    elif command.command == "create_image":
+        args = split_preserving_quotes(command.arguments)
+        command_response, image_array = _create_image(*args)
+        success = succeeded(command_response)
+        for image_mediatype_tuple in image_array:
+            image_data_tuple_array.append(image_mediatype_tuple)
+    elif command.command == "view_page":
+        result = _execute_command(command.command, command.arguments, command.backtick_content)
+        success = succeeded(result)
+        if isinstance(result, tuple):
+            command_response, screenshot_path = result
+            if screenshot_path and os.path.exists(screenshot_path):
+                image_base64, media_type = _load_and_resize_image(screenshot_path)
+                if media_type:
+                    image_data_tuple_array.append((image_base64, media_type))
+                else:
+                    success = False
+                    # image_base64 contains the error message when media_type is None
+                    command_response = (command_response or "") + f"\n[Screenshot load failed: {image_base64}]"
+            command_response = (command_response or "ok") + "\n"
+        else:
+            command_response = (result or "ok") + "\n"
+    elif command.command == "mcp_call":
+        result = _execute_command(command.command, command.arguments, command.backtick_content)
+        success = succeeded(result)
+        if isinstance(result, tuple):
+            command_response, images = result
+            for image_b64, media_type in (images or []):
+                if media_type not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
+                    success = False
+                    command_response = (command_response or "") + f"\n[Unsupported image type: {media_type}]"
+                    continue
+                try:
+                    raw = base64.b64decode(image_b64)
+                except Exception as e:
+                    success = False
+                    command_response = (command_response or "") + f"\n[Image decode failed: {e}]"
+                    continue
+                resized_b64, ok_type = _resize_image_bytes(raw)
+                if ok_type:
+                    image_data_tuple_array.append((resized_b64, ok_type))
+                else:
+                    success = False
+                    command_response = (command_response or "") + f"\n[Image resize failed: {resized_b64}]"
+            command_response = (command_response or "ok") + "\n"
+        else:
+            command_response = (result or "ok") + "\n"
+    elif command.command == "deep_read":
+        # deep_read wraps another command, bypassing truncation
+        inner_result = _execute_command(
+            command.arguments, None, command.backtick_content, truncate=False
+        )
+        success = succeeded(inner_result)
+        if isinstance(inner_result, tuple):
+            # e.g. view_page returns (text, screenshot_path) — keep
+            # only the text part for the deep_read response.
+            inner_result = inner_result[0] if inner_result else None
+        if not isinstance(inner_result, str):
+            inner_result = str(inner_result) if inner_result is not None else "ok"
+        command_response = (inner_result or "ok") + "\n"
+    else:
+        result = _execute_command(command.command, command.arguments, command.backtick_content)
+        # Defensive: a tool without a dedicated branch that returns a
+        # tuple (e.g. (text, images)) would otherwise crash on
+        # tuple + "\n".  Use the text part only.
+        success = succeeded(result)
+        if isinstance(result, tuple):
+            result = result[0] if result and isinstance(result[0], str) else None
+        command_response = (result or "ok") + "\n"
+        if command.command == "run_console_command":
+            limit = 10000
+            if len(command_response) >= limit:
+                concise_command_response = concise_representation(command_response, limit)
+                command_response = f"Truncating command response to {limit} characters...\n" + concise_command_response
+    return command_response, image_data_tuple_array, success
 
 
 # ── Image handling ──────────────────────────────────────────────────
@@ -553,20 +589,21 @@ def _execute_command(command, arguments, backticks, truncate=True):
     try:
         function = getattr(functions, cmd_name)
     except AttributeError:
-        return f"Error: Command not found: {cmd_name}"
+        return ToolOutput(f"Error: Command not found: {cmd_name}", False)
     try:
         result = function(*args) if args else function()
         if result is None:
             return "ok"
         # Handle tuple results (e.g. view_page returns (text, path))
         if isinstance(result, tuple):
-            first = truncate_output(result[0]) if truncate and isinstance(result[0], str) else result[0]
+            first = (ToolOutput(truncate_output(result[0]), succeeded(result))
+                     if truncate and isinstance(result[0], str) else result[0])
             return (first,) + result[1:]
-        if truncate:
-            return truncate_output(result)
+        if isinstance(result, str):
+            return ToolOutput(truncate_output(result) if truncate else result, succeeded(result))
         return result
     except Exception as e:
-        return f"Error executing command: {e}\n {cmd_name}, {arguments}, {backticks}"
+        return ToolOutput(f"Error executing command: {e}\n {cmd_name}, {arguments}, {backticks}", False)
 
 
 def terminate_process():

@@ -1,0 +1,191 @@
+"""Harness execution feedback is based on execution, not assistant prose."""
+
+import io
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+import pytest
+from rich.console import Console
+
+from agents import ui
+from agents.tools import functions, parser
+from agents.tools.outcomes import ToolOutput
+
+
+def execute(content, **kwargs):
+    events = []
+    result = parser.process_content(
+        content, on_command_status=lambda *event: events.append(event), **kwargs
+    )
+    return result, events
+
+
+def test_queued_commands_report_in_execution_order():
+    with mock.patch.object(functions, "read_file", return_value="contents"):
+        result, events = execute("Command: read_file a\nCommand: read_file b")
+    assert result == ("contents\ncontents\n", [])
+    assert events == [("read_file", None), ("read_file", True)] * 2
+
+
+@pytest.mark.parametrize("text", ["plain prose", "Command: end_session"])
+def test_no_execution_has_no_feedback(text):
+    assert execute(text) == (("End.", []), [])
+
+
+def test_unknown_command_fails():
+    result, events = execute("Command: nonexistent_tool")
+    assert "Command not found" in result[0]
+    assert events == [("nonexistent_tool", None), ("nonexistent_tool", False)]
+
+
+def test_tool_exception_fails_without_changing_error_result():
+    with mock.patch.object(functions, "read_file", side_effect=ValueError("broken")):
+        result, events = execute("Command: read_file a")
+    assert "Error executing command: broken" in result[0]
+    assert events[-1] == ("read_file", False)
+
+
+def test_blocked_wrapper_does_not_execute():
+    with mock.patch.object(functions, "write_file") as write:
+        result, events = execute(
+            "Command: deep_read write_file x", blocked_commands={"write_file"}
+        )
+    write.assert_not_called()
+    assert "[BLOCKED:" in result[0]
+    assert events == [("deep_read", None), ("deep_read", False)]
+
+
+@pytest.mark.parametrize("script,success", [
+    ("exit 7", False),
+    ("printf 'Error: this is ordinary output'; exit 0", True),
+    ("printf 'looks fine'; exit 2", False),
+    ("true", True),
+    ("kill -TERM $$", False),
+])
+def test_shell_status_uses_exit_code(script, success):
+    with mock.patch.object(functions, "_get_tty", return_value=io.StringIO()):
+        _, events = execute(f'Command: run_console_command "{script}"')
+    assert events == [("run_console_command", None), ("run_console_command", success)]
+
+
+def test_real_file_contents_are_not_errors():
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "file.txt"
+        path.write_text("Error: this is file content\n")
+        result, events = execute(f"Command: read_file {path}")
+    assert result[0] == "Error: this is file content\n\n"
+    assert events[-1] == ("read_file", True)
+
+
+def test_missing_file_fails():
+    _, events = execute("Command: read_file /nonexistent-command-status-test/file")
+    assert events[-1] == ("read_file", False)
+
+
+def test_deep_read_preserves_explicit_failure():
+    with mock.patch.object(functions, "read_file", return_value=ToolOutput("failed", False)):
+        result, events = execute("Command: deep_read read_file a")
+    assert result == ("failed\n", [])
+    assert events[-1] == ("deep_read", False)
+
+
+def test_failure_survives_truncation():
+    with mock.patch.object(functions, "read_file", return_value=ToolOutput("x" * 70000, False)):
+        _, events = execute("Command: read_file a")
+    assert events[-1] == ("read_file", False)
+
+
+def test_partial_find_replace_is_failure(tmp_path):
+    path = tmp_path / "file"
+    path.write_text("old\n")
+    fence = chr(96) * 5
+    text = (f"Command: find_and_replace {path}\n{fence}\n"
+            "<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\nmissing\n=======\nx\n>>>>>>> REPLACE\n"
+            f"{fence}")
+    result, events = execute(text)
+    assert path.read_text() == "new\n"
+    assert "skipped 1" in result[0]
+    assert events[-1] == ("find_and_replace", False)
+
+
+def test_image_load_failure():
+    _, events = execute("Command: view_image /missing-image.png")
+    assert events[-1] == ("view_image", False)
+
+
+def test_screenshot_load_failure():
+    with mock.patch.object(functions, "view_page", create=True,
+                           return_value=("page", __file__)):
+        with mock.patch.object(parser, "_load_and_resize_image", return_value=("bad", None)):
+            _, events = execute("Command: view_page https://example.com")
+    assert events[-1] == ("view_page", False)
+
+
+def test_interrupt_reports_failure_and_propagates():
+    events = []
+    with mock.patch.object(functions, "read_file", side_effect=KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            parser.process_content("Command: read_file a",
+                                   on_command_status=lambda *args: events.append(args))
+    assert events[-1] == ("read_file", False)
+
+
+def test_feedback_failure_does_not_prevent_execution():
+    with mock.patch.object(functions, "read_file", return_value="contents"):
+        result = parser.process_content("Command: read_file a",
+                                        on_command_status=mock.Mock(side_effect=OSError))
+    assert result == ("contents\n", [])
+
+
+@pytest.mark.parametrize("status,mark", [(None, "…"), (True, "✓"), (False, "✗")])
+def test_ui_renders_literal_name_on_console_not_stdout(status, mark, capsys):
+    output = io.StringIO()
+    console = Console(file=output, color_system=None, theme=ui.agent_theme)
+    with mock.patch.object(ui, "_get_console", return_value=console):
+        ui.print_command_status("tool[red]", status)
+    assert output.getvalue().strip() == f"{mark} tool[red]"
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_mcp_native_outcome(failure):
+    from types import SimpleNamespace
+    from agents.tools.mcp_client import MCPManager
+    manager = MCPManager.__new__(MCPManager)
+    result = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="Error: arbitrary data")],
+        structuredContent=None, isError=failure,
+    )
+    handle = SimpleNamespace(session=SimpleNamespace(call_tool=mock.Mock()))
+    with mock.patch.object(manager, "_get_handle", return_value=handle), \
+         mock.patch.object(manager, "_run_on", return_value=result):
+        text, images = manager.call_tool("server", "tool")
+    assert text == "Error: arbitrary data"
+    assert text.success is not failure
+    with mock.patch.object(functions, "mcp_call", return_value=(text, images)):
+        _, events = execute("Command: mcp_call server tool")
+    assert events[-1] == ("mcp_call", not failure)
+
+
+def test_mcp_bad_attachment_fails():
+    with mock.patch.object(functions, "mcp_call",
+                           return_value=("text", [("bad-image", "image/png")])):
+        result, events = execute("Command: mcp_call server tool")
+    assert "Image decode failed" in result[0] or "Image resize failed" in result[0]
+    assert events[-1] == ("mcp_call", False)
+
+
+def test_create_image_reported_failure():
+    with mock.patch.object(parser, "_create_image",
+                           return_value=("Image generation error: failed", [])):
+        _, events = execute('Command: create_image "prompt" image.png')
+    assert events[-1] == ("create_image", False)
+
+
+def test_successful_output_with_error_line_is_not_failure():
+    with mock.patch.object(functions, "write_file",
+                           return_value="file written\nError: content in diff"):
+        _, events = execute("Command: write_file a")
+    assert events[-1] == ("write_file", True)
