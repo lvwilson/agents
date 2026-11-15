@@ -66,13 +66,6 @@ def main(argv=None):
     console.print(table)
     if not report["models"]:
         console.print("No usage recorded yet.")
-    if report["models"]:
-        console.print("Hourly estimate uses tracked active agent time only; "
-                      "excludes feedback waits, stopped time and legacy untimed costs.")
-    if args.verbose:
-        console.print("Read includes cache reads; output includes reasoning. "
-                      "Percentages: cache-read / read; reasoning / output. "
-                      "Only provider-reported tokens are counted.")
     return 0
 
 

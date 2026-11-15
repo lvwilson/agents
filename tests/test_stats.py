@@ -152,6 +152,18 @@ class StatisticsTests(StatsFixture):
         self.assertNotIn("Cache-read", text)
         self.assertNotIn("Reasoning", text)
 
+    def test_reports_do_not_include_disclaimer_footnotes(self):
+        stats.TaskTracker("abc").record_usage(usage())
+        for flags in ((), ("--verbose",), ("--global",),
+                      ("--global", "--verbose")):
+            with self.subTest(flags=flags):
+                text = self.report(*flags)
+                self.assertIn("Est. USD/hour", text)
+                for footnote in ("Hourly estimate uses", "excludes feedback waits",
+                                 "legacy untimed costs", "Read includes",
+                                 "Percentages:", "Only provider-reported"):
+                    self.assertNotIn(footnote, text)
+
     def test_verbose_report_includes_percentages(self):
         stats.TaskTracker("abc").record_usage(usage())
         text = self.report("--verbose")
