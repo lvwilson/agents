@@ -201,9 +201,9 @@ class TestOneShotSquashDoesNotClobberTracking(unittest.TestCase):
         config = {**_FAKE_CONFIG, "squash_prompt": "SQUASH PROMPT"}
 
         def _one_turn(self):
-            # Exactly one real command turn — run_agent saves the context
-            # BEFORE the post-run episode turns, so the main conversation
-            # must have produced the tracking values.  A plain function
+            # Exactly one real command turn. The session is saved after
+            # post-run episode turns, whose side-channel compression must
+            # preserve main-conversation tracking. A plain function
             # (not a Mock side_effect) becomes a bound method when set as
             # the class attribute, so it receives self.
             return self._iterate()
@@ -229,6 +229,7 @@ class TestOneShotSquashDoesNotClobberTracking(unittest.TestCase):
              mock.patch.object(agents_module, "is_git_repo",
                                return_value=False), \
              mock.patch.object(Agent, "run", _one_turn), \
+             mock.patch.object(Agent, "print_final_summary"), \
              mock.patch.object(Agent, "_seed_first_turn"), \
              mock.patch.object(agents_module, "process_content",
                                return_value=("ok output", [])):

@@ -1890,6 +1890,8 @@ class Agent:
         finally:
             signal.signal(signal.SIGINT, original_sigint)
 
+    def print_final_summary(self):
+        """Render completion only after all session finalization is done."""
         # Print final summary + whole-task metrics (output rate and
         # estimated cost-per-hour are None when no generation completed,
         # which the panel renders as an unmeasured "—" rate / no line).
@@ -2228,9 +2230,6 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
     completion = completion_result.text if completion_result else "Error"
     success = completion_result.success if completion_result else False
 
-    if save:
-        agent.save_context()
-
     # ── Episode memory ──────────────────────────────────────────────
     # Prompt the agent for a short episode summary, store it, then
     # squash old episodes if the threshold has been reached.
@@ -2258,9 +2257,11 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
                         ctx = [_form_message("user",
                                              squash_prompt + "\n\n"
                                              + input_text)]
-                        return agent.client.generate_response(
+                        result = agent.client.generate_response(
                             "You are a concise summarizer.", ctx
                         )
+                        agent.client.record_step_metrics()
+                        return result
                     finally:
                         (agent.client.last_input_tokens,
                          agent.client.last_output_tokens,
@@ -2297,6 +2298,12 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
                     "(no commit message was generated).",
                     style="warning",
                 )
+
+    # Persist and display the final totals, including episode memory,
+    # optional compression, and commit-message generation above.
+    if save:
+        agent.save_context()
+    agent.print_final_summary()
 
     return completion, success, agent.session_id
 
