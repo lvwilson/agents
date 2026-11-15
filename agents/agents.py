@@ -2253,6 +2253,7 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
 
         completion_start = len(agent.context) if restore else 0
         agent.run()
+        agent._stats_update("resume")  # Finalization is active work, even after a pause.
         # The completion block is not guaranteed to sit at context[-2]:
         # if the agent's final reply ends with a Worklog line or a trailing
         # Command, the loop runs one more iteration and the completion

@@ -7,6 +7,7 @@ import logging
 from contextlib import contextmanager
 import sqlite3
 import time
+import threading
 import uuid
 from pathlib import Path
 
@@ -34,6 +35,11 @@ def _connect(read_only=False):
             status TEXT NOT NULL, interruptions INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS tasks_folder ON tasks(folder_hash);
+        CREATE TABLE IF NOT EXISTS runtime (
+            task_id TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+            cost REAL NOT NULL DEFAULT 0, seconds REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY(task_id, provider, model)
+        );
         CREATE TABLE IF NOT EXISTS usage (
             task_id TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
             cost REAL NOT NULL DEFAULT 0, calls INTEGER NOT NULL DEFAULT 0,
@@ -53,13 +59,21 @@ def _connect(read_only=False):
 
 
 class TaskTracker:
-    """A task survives resumes; callbacks record only newly incurred usage."""
+    """Persist usage and monotonic active-time checkpoints across resumes.
+
+    Never extrapolate from wall timestamps: a dead process must not keep adding
+    runtime. Historical usage stays separate from timed cost so upgrading cannot
+    divide old charges by only a new run's duration.
+    """
 
     def __init__(self, session_id, task_id=None, resume=False):
         from .memory import folder_hash, folder_path
         self.folder_hash = folder_hash()
         self.folder_path = folder_path()
         self.task_id = task_id or uuid.uuid4().hex
+        self._lock = threading.RLock()
+        self._active_since = time.monotonic()
+        self._last_model = None
         now = time.time()
         with _connect() as db:
             if resume and task_id is None:
@@ -82,8 +96,26 @@ class TaskTracker:
             """, (self.task_id, self.folder_hash, self.folder_path,
                   session_id, now, now))
 
+    def _checkpoint(self, db, now, model=None, cost=0):
+        key = model or self._last_model
+        if key is not None:
+            seconds = (max(0, now - self._active_since)
+                       if self._active_since is not None else 0)
+            db.execute(
+                """INSERT INTO runtime VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, provider, model) DO UPDATE SET
+                    cost=cost+excluded.cost, seconds=seconds+excluded.seconds""",
+                (self.task_id, *key, cost, seconds))
+
     def record_usage(self, usage):
+        with self._lock:
+            self._record_usage(usage)
+
+    def _record_usage(self, usage):
+        key = (_provider_name(usage["provider"]), usage["model"])
         with _connect() as db:
+            now = time.monotonic()
+            self._checkpoint(db, now, key, usage["cost"])
             db.execute("""
                 INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(task_id, provider, model) DO UPDATE SET
@@ -96,19 +128,36 @@ class TaskTracker:
                   usage.get("calls", 1),
                   usage["input_tokens"], usage["cache_read_tokens"],
                   usage["output_tokens"], usage["reasoning_tokens"]))
+        # Advance only after the transaction commits.
+        if self._active_since is not None:
+            self._active_since = now
+        self._last_model = key
+
+    def resume(self):
+        with self._lock:
+            if self._active_since is None:
+                self._active_since = time.monotonic()
+
+    def _stop(self, status, interruption=False):
+        with _connect() as db:
+            self._checkpoint(db, time.monotonic())
+            db.execute(
+                """UPDATE tasks SET interruptions=interruptions+?,
+                   updated=?, status=? WHERE id=?""",
+                (int(interruption), time.time(), status, self.task_id))
+        self._active_since = None
 
     def interrupt(self):
-        with _connect() as db:
-            db.execute("""UPDATE tasks SET interruptions=interruptions+1,
-                          updated=?, status='interrupted' WHERE id=?""",
-                       (time.time(), self.task_id))
+        with self._lock:
+            self._stop("interrupted", interruption=True)
 
     def finish(self, status):
         if status not in {"successful", "failed", "interrupted", "unfinished"}:
             raise ValueError("Invalid task status")
-        with _connect() as db:
-            db.execute("UPDATE tasks SET status=?, updated=? WHERE id=?",
-                       (status, time.time(), self.task_id))
+        with self._lock:
+            self._stop(status)
+            if status == "unfinished":
+                self.resume()
 
 
 def read_stats(global_scope=False):
@@ -142,6 +191,17 @@ def read_stats(global_scope=False):
             FROM usage u JOIN tasks t ON u.task_id=t.id
         """ + where + " GROUP BY u.provider, u.model ORDER BY cost DESC, u.model, u.provider",
             args)]
+        timed = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime'").fetchone():
+            timed = {(row["provider"], row["model"]): row for row in db.execute(
+                """SELECT r.provider, r.model, SUM(r.cost) timed_cost,
+                          SUM(r.seconds) active_seconds
+                   FROM runtime r JOIN tasks t ON r.task_id=t.id"""
+                + where + " GROUP BY r.provider, r.model", args)}
+        for row in models:
+            timing = timed.get((row["provider"], row["model"]))
+            row["active_seconds"] = timing["active_seconds"] if timing else 0
+            row["timed_cost"] = timing["timed_cost"] if timing else 0
     return {"folder": path, "tasks": tasks, "interruptions": interruptions,
             "models": models}
 

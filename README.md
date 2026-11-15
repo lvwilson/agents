@@ -281,9 +281,9 @@ or override without editing the file:
 ### Persistent folder statistics
 
 ```bash
-agent stats                    # Current folder: tasks, interruptions, per-model costs
+agent stats                    # Current folder: tasks, costs and estimated cost per active hour
 agent stats --global           # All tracked folders
-agent stats --verbose          # Also show tokens and cache/reasoning percentages
+agent stats --verbose          # Also show calls, tokens and cache/reasoning percentages
 agent stats --global --verbose
 ```
 
@@ -300,14 +300,24 @@ even when the user continues and later completes the task successfully. Sub-agen
 sessions count as separate tasks and contribute their own usage to the folder.
 Tasks killed before graceful shutdown may remain unfinished.
 
-Costs are in USD, broken down by provider and model. Usage is persisted after each
-reported API response, including summarization, episode-memory maintenance, and
+Costs are in USD, broken down by provider and model. **Est. USD/hour** is
+timed cost divided by tracked active agent hours (including tools and
+finalization), not calendar time. Feedback waits and time between runs/resumes
+are excluded. Time is checkpointed with usage and at pause/finish; a hard kill
+retains only the last checkpoint, never accumulating time while stopped.
+Per-model intervals are attributed to the model reporting usage; trailing work
+goes to the last model used. Totals divide summed timed costs by summed active
+agent hours, so concurrent sub-agents contribute their own time. Legacy costs
+remain in cost totals but are excluded from hourly estimates; missing timing
+shows an em dash. Estimates can be volatile for short runs.
+
+Usage is persisted after each reported API response, including summarization, episode-memory maintenance, and
 automatic commit-message generation on the session's shared client. Gemini's
 upfront cache-storage charges are also included without adding generation calls.
 Tracking applies to agent sessions; standalone utilities such as `agent-commit`
 are not included.
 
-With `--verbose` (or `-v`), **Read** is total input, including **Cache-read**.
+With `--verbose` (or `-v`), **Calls** shows API call counts. **Read** is total input, including **Cache-read**.
 **Output** includes **Reasoning**, so these columns are subsets, not extra
 tokens to add together. **Cache read %** is cache-read / read × 100;
 **Reasoning %** is reasoning / output × 100. A zero denominator displays `—`.

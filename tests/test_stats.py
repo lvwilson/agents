@@ -147,13 +147,15 @@ class StatisticsTests(StatsFixture):
         text = self.report()
         self.assertIn("test-model", text)
         self.assertIn("$0.125000", text)
+        self.assertNotIn("Calls", text)
+        self.assertIn("Est. USD/hour", text)
         self.assertNotIn("Cache-read", text)
         self.assertNotIn("Reasoning", text)
 
     def test_verbose_report_includes_percentages(self):
         stats.TaskTracker("abc").record_usage(usage())
         text = self.report("--verbose")
-        for label in ("Read", "Cache-read", "Output", "Reasoning", "40.0%", "25.0%"):
+        for label in ("Calls", "Read", "Cache-read", "Output", "Reasoning", "40.0%", "25.0%"):
             self.assertIn(label, text)
 
     def test_zero_token_usage_does_not_divide_by_zero(self):
@@ -272,3 +274,214 @@ class LifecycleTests(StatsFixture):
         self.assertEqual(completion, "Error")
         self.assertEqual(stats.read_stats()["tasks"], {"failed": 1})
 
+
+
+class ActiveRuntimeTests(StatsFixture):
+    def setUp(self):
+        super().setUp()
+        self.now = 0
+        patch = mock.patch("agents.stats.time.monotonic", side_effect=lambda: self.now)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def row(self):
+        return stats.read_stats()["models"][0]
+
+    def test_active_run_includes_tools_and_trailing_finalization(self):
+        tracker = stats.TaskTracker("abc")
+        self.now = 600
+        tracker.record_usage(usage(cost=1))
+        self.now = 900
+        tracker.finish("successful")
+        self.assertEqual(self.row()["active_seconds"], 900)
+        self.assertEqual(self.row()["timed_cost"], 1)
+        self.assertIn("$4.00", self.report())
+
+    def test_feedback_pause_is_excluded_and_continue_restarts_clock(self):
+        tracker = stats.TaskTracker("abc")
+        self.now = 60
+        tracker.record_usage(usage())
+        self.now = 100
+        tracker.interrupt()
+        self.now = 10000
+        tracker.finish("unfinished")
+        self.now = 10100
+        tracker.record_usage(usage())
+        self.now = 10200
+        tracker.finish("successful")
+        self.assertEqual(self.row()["active_seconds"], 300)
+        self.assertEqual(self.row()["timed_cost"], 0.25)
+
+    def test_resume_excludes_gap_between_processes(self):
+        tracker = stats.TaskTracker("abc")
+        self.now = 100
+        tracker.record_usage(usage())
+        tracker.interrupt()
+        self.now = 100000
+        resumed = stats.TaskTracker("abc", tracker.task_id, resume=True)
+        self.now += 200
+        resumed.record_usage(usage())
+        resumed.finish("successful")
+        self.assertEqual(self.row()["active_seconds"], 300)
+        self.assertEqual(sum(stats.read_stats()["tasks"].values()), 1)
+
+    def test_hard_kill_retains_checkpoint_without_counting_downtime(self):
+        tracker = stats.TaskTracker("abc")
+        self.now = 100
+        tracker.record_usage(usage())
+        self.now = 100000
+        self.assertEqual(self.row()["active_seconds"], 100)
+        recovered = stats.TaskTracker("abc", resume=True)
+        self.now += 50
+        recovered.record_usage(usage())
+        recovered.finish("successful")
+        self.assertEqual(self.row()["active_seconds"], 150)
+
+    def test_finished_run_does_not_accumulate_stopped_time(self):
+        tracker = stats.TaskTracker("abc")
+        self.now = 100
+        tracker.record_usage(usage())
+        tracker.finish("failed")
+        self.now = 100000
+        tracker.finish("failed")
+        self.assertEqual(self.row()["active_seconds"], 100)
+
+    def test_wall_clock_changes_do_not_affect_duration(self):
+        with mock.patch("agents.stats.time.time", return_value=100000):
+            tracker = stats.TaskTracker("abc")
+        self.now = 600
+        with mock.patch("agents.stats.time.time", return_value=1):
+            tracker.record_usage(usage())
+            tracker.finish("successful")
+        self.assertEqual(self.row()["active_seconds"], 600)
+
+    def test_zero_duration_is_unavailable_not_division_by_zero(self):
+        tracker = stats.TaskTracker("abc")
+        tracker.record_usage(usage())
+        tracker.finish("successful")
+        self.assertEqual(self.row()["active_seconds"], 0)
+        self.assertEqual(stats_cli._hourly(1, 0), "—")
+        self.assertIn("—", self.report())
+
+    def test_model_rates_and_total_are_weighted_by_active_time(self):
+        tracker = stats.TaskTracker("abc")
+        self.now = 600
+        tracker.record_usage(usage(model="one", cost=1))
+        self.now = 1800
+        tracker.record_usage(usage(model="two", cost=4))
+        tracker.finish("successful")
+        rows = {row["model"]: row for row in stats.read_stats()["models"]}
+        self.assertEqual(rows["one"]["active_seconds"], 600)
+        self.assertEqual(rows["two"]["active_seconds"], 1200)
+        # $6/hour and $12/hour; total $5 / 0.5 hours = $10/hour, not $18 or $9.
+        for value in ("$6.00", "$12.00", "$10.00"):
+            self.assertIn(value, self.report())
+
+    def test_concurrent_agents_contribute_separate_active_hours(self):
+        first = stats.TaskTracker("one")
+        second = stats.TaskTracker("two")
+        self.now = 600
+        first.record_usage(usage(cost=1))
+        second.record_usage(usage(cost=1))
+        first.finish("successful")
+        second.finish("successful")
+        self.assertEqual(self.row()["active_seconds"], 1200)
+        self.assertIn("$6.00", self.report())
+
+    def test_concurrent_callbacks_do_not_duplicate_elapsed_time(self):
+        tracker = stats.TaskTracker("abc")
+        self.now = 600
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(lambda _: tracker.record_usage(usage()), range(30)))
+        tracker.finish("successful")
+        self.assertEqual(self.row()["active_seconds"], 600)
+        self.assertEqual(self.row()["timed_cost"], 30 * 0.125)
+
+    def test_cost_only_events_are_included_in_hourly_cost(self):
+        tracker = stats.TaskTracker("abc")
+        self.now = 300
+        tracker.record_usage(usage(cost=0.5, calls=0))
+        self.now = 600
+        tracker.record_usage(usage(cost=0.5))
+        tracker.finish("successful")
+        self.assertEqual(self.row()["calls"], 1)
+        self.assertEqual(self.row()["active_seconds"], 600)
+        self.assertIn("$6.00", self.report())
+
+    def test_usage_failure_rolls_back_timing_and_does_not_advance_clock(self):
+        tracker = stats.TaskTracker("abc")
+        self.now = 100
+        invalid = usage()
+        del invalid["output_tokens"]
+        with self.assertRaises(KeyError):
+            tracker.record_usage(invalid)
+        self.now = 200
+        tracker.record_usage(usage())
+        self.assertEqual(self.row()["active_seconds"], 200)
+        self.assertEqual(self.row()["timed_cost"], 0.125)
+
+    def test_legacy_database_read_only_and_untimed_cost_excluded_after_resume(self):
+        tracker = stats.TaskTracker("abc")
+        self.now = 100
+        tracker.record_usage(usage(cost=10))
+        tracker.finish("successful")
+        import sqlite3
+        with sqlite3.connect(stats.database_path()) as db:
+            db.execute("DROP TABLE runtime")
+        before = stats.database_path().read_bytes()
+        self.assertEqual(self.row()["active_seconds"], 0)
+        self.assertIn("—", self.report())
+        self.assertEqual(stats.database_path().read_bytes(), before)
+        self.now = 10000
+        resumed = stats.TaskTracker("abc", tracker.task_id, resume=True)
+        self.now += 600
+        resumed.record_usage(usage(cost=1))
+        resumed.finish("successful")
+        self.assertEqual(self.row()["cost"], 11)
+        self.assertEqual(self.row()["timed_cost"], 1)
+        self.assertEqual(self.row()["active_seconds"], 600)
+        self.assertIn("$6.00", self.report())
+
+    def test_timing_respects_folder_and_global_scope(self):
+        first = stats.TaskTracker("one")
+        self.now = 100
+        first.record_usage(usage())
+        first.finish("successful")
+        self.folder = self.folder.parent / "other"
+        self.folder.mkdir()
+        self.identity = "b" * 64
+        (self.folder / ".agent").write_text("folder_hash: " + self.identity)
+        second = stats.TaskTracker("two")
+        self.now += 200
+        second.record_usage(usage())
+        second.finish("successful")
+        self.assertEqual(self.row()["active_seconds"], 200)
+        self.assertEqual(stats.read_stats(True)["models"][0]["active_seconds"], 300)
+
+    def test_finalization_restarts_timing_after_interrupted_run(self):
+        agent = _make_agent()
+        agent._stats_enabled = True
+        agent._stats_task_id = None
+        agent._stats_interrupted = False
+        agent._start_stats()
+
+        def run():
+            self.now = 100
+            agent.client.usage_callback(usage())
+            agent._stats_update("interrupt")
+            agent._stats_interrupted = True
+            self.now = 10000  # Feedback wait before the user exits.
+
+        def summarize():
+            self.now = 10100
+            agent.client.usage_callback(usage())
+            return None
+
+        agent.run = run
+        agent._seed_first_turn = mock.Mock()
+        agent._request_episode_summary = summarize
+        agent.print_final_summary = mock.Mock()
+        with mock.patch.object(module, "Agent", return_value=agent):
+            module.run_agent("fake", "task", 2, nogit=True, save=False)
+        self.assertEqual(self.row()["active_seconds"], 200)
+        self.assertEqual(stats.read_stats()["tasks"], {"interrupted": 1})
