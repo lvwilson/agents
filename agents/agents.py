@@ -2301,13 +2301,21 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
     return completion, success, agent.session_id
 
 
-def main():
-    """Parse arguments and run the agent."""
+def main(argv=None):
+    """Dispatch configuration commands, or parse arguments and run the agent."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "model":
+        from .cli.models_cli import main as models_main
+        return models_main(argv[1:], default_scope="folder", prog="agent model")
     # Register signal handler here rather than at import time so that
     # importing this module as a library doesn't install a handler as a
     # side-effect.
     signal.signal(signal.SIGTERM, sigterm_handler)
-    parser = argparse.ArgumentParser(description="Autonomous AI agent")
+    parser = argparse.ArgumentParser(
+        description="Autonomous AI agent",
+        epilog="Configure defaults: agent model set MODEL [--global] [--provider NAME]. "
+               "See agent model --help for model management commands.",
+    )
     parser.add_argument(
         'command', type=str, nargs='?',
         help='A command string like "update my system".  Optional when '
@@ -2368,7 +2376,7 @@ def main():
              "Use agent-models to discover and apply catalog updates.",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # --list-models: show table and exit (no git check, no agent startup).
     if args.list_models is not None:
@@ -2476,4 +2484,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

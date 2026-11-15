@@ -11,8 +11,9 @@ from ..model_discovery import discover_models
 from ..tools.default_model import add_default_model_arguments, save_default_model
 
 
-def main(argv=None):
+def main(argv=None, *, default_scope="global", prog=None):
     parser = argparse.ArgumentParser(
+        prog=prog,
         description="List supported models, set defaults, and explicitly update the model catalog.",
         allow_abbrev=False,
     )
@@ -23,9 +24,13 @@ def main(argv=None):
                          help="Show a readable table instead of JSON")
     selection = commands.add_parser(
         "set-default", aliases=["set"], allow_abbrev=False,
-        help="Save a default model for future sessions (global unless --project)",
+        help=f"Save a default model for future sessions ({default_scope} by default)",
     )
-    add_default_model_arguments(selection)
+    add_default_model_arguments(selection, default_scope=default_scope)
+    selection.description = (
+        f"Save a model and provider for future sessions. Default scope: {default_scope}. "
+        "Use --global for user-wide settings or --folder for this directory."
+    )
     discover = commands.add_parser("discover", help="Query a hosted provider's model listing")
     discover.add_argument("provider")
     discover.add_argument("--model", action="append", default=[],

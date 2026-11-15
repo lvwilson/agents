@@ -1,4 +1,6 @@
 """Allow running the package with ``python -m agents``."""
+import sys
+
 from .agents import main
 
-main()
+sys.exit(main())

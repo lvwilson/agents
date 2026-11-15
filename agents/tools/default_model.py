@@ -23,13 +23,15 @@ def _parser():
     return parser
 
 
-def add_default_model_arguments(parser):
+def add_default_model_arguments(parser, *, default_scope="global"):
     """Add shared default-selection options to a tool or shell parser."""
     parser.add_argument("model")
     scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--scope", choices=("global", "project"), default="global")
+    scope.add_argument("--scope", choices=("global", "project", "folder"), default=default_scope)
     scope.add_argument("--global", dest="scope", action="store_const", const="global")
     scope.add_argument("--project", dest="scope", action="store_const", const="project")
+    scope.add_argument("--folder", dest="scope", action="store_const", const="folder",
+                       help="Save in the current folder, not an ancestor")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--local", action="store_true")
     mode.add_argument("--online", action="store_true")
@@ -151,10 +153,12 @@ def save_default_model(options):
         raise ValueError("this backend selection cannot be represented by a default config")
 
     project = project_config_path()
-    path = (
-        global_config_path() if options.scope == "global"
-        else project or os.path.join(os.getcwd(), AGENT_FILENAME)
-    )
+    if options.scope == "global":
+        path = global_config_path()
+    elif options.scope == "folder":
+        path = os.path.join(os.getcwd(), AGENT_FILENAME)
+    else:
+        path = project or os.path.join(os.getcwd(), AGENT_FILENAME)
     write_agent_config_keys(path, set_keys={
         "model": resolved_model,
         "provider": resolved_provider,

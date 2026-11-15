@@ -560,20 +560,40 @@ List supported models and save a default directly from your shell, without
 starting an agent or making an inference request:
 
 ```bash
-agent-model list
-agent-model list --provider openai --table
-agent-model set-default gpt-6.1-sol
-agent-model set-default my-local-model --project --local --port 11434
-agent-model set custom-model --online --provider openai
+agent model list
+agent model list --provider openai --table
+agent model set gpt-6.1-sol
+agent model set gpt-6.1-sol --global
+agent model set custom-model --provider openai
+agent model set my-local-model --local --port 11434
 ```
+
+`agent model set MODEL` saves the model and provider in **the current folder's
+`.agent` file** by default, creating it if needed. It never edits a parent
+folder's file. Settings apply to future sessions in this folder and its
+subfolders (unless a nearer `.agent` overrides them); sibling folders are
+unaffected. Existing comments, memory identity, and unrelated settings are
+preserved.
+
+Use `--global` to save user-wide defaults in
+`~/.agents/agent_config.yaml`; folder settings take precedence. `--provider NAME`
+selects an explicit provider, including for uncatalogued hosted model IDs.
+Known hosted models infer their provider automatically. For unknown local
+models, use `--local` and optionally `--host` / `--port`.
+CLI model/provider flags still override saved settings.
 
 `list` prints effective offline catalog metadata as JSON; `--table` shows
 a readable table of models, context limits, and prices. Listing does not
-verify account access or discover models on a local server. `set` is an alias
-for `set-default`. Global defaults are saved unless `--project` is specified.
-`agent-models` remains available with the same subcommands, including catalog
-`discover` and `import`. Run `pip install -e .` after updating to register
-`agent-model`, or use `python -m agents.cli.models_cli` with the same arguments.
+verify account access or discover models on a local server. Model management
+does not start an agent or make inference requests. `discover` and `import`
+are also available under `agent model`. `set-default` is an alias for `set`.
+
+The legacy `agent-model` and `agent-models` commands remain supported and
+retain their **global-by-default** behavior. Use `--folder` to target the
+current directory or `--project` to update the nearest existing ancestor
+`.agent` (creating one in the current directory if absent). These scope
+options are also available under `agent model`.
+`python -m agents model ...` provides the same nested commands.
 
 Both the shell command and agent tool accept the selection options below.
 You can also ask the agent to change your default using the persistent tool:
@@ -588,12 +608,13 @@ Command: set_default_model custom-model --provider openai --base-url https://pro
 `agent-model set-default`. The tool syntax is:
 
 ```text
-set_default_model MODEL [--global | --project | --scope global|project]
+set_default_model MODEL [--global | --project | --folder | --scope global|project|folder]
     [--local | --online] [--provider NAME]
     [--base-url URL | --host HOST --port PORT]
 ```
 
-- **Global** (default): writes `~/.agents/agent_config.yaml`.
+- **Global** (tool and legacy CLI default): writes `~/.agents/agent_config.yaml`.
+- **Folder** (`agent model set` default): writes `.agent` in the current directory.
 - **Project**: updates the nearest existing `.agent` searched upward from the
   working directory, or creates `.agent` in that directory if none exists.
 - A known hosted model selects its hosting provider. An unknown name defaults
