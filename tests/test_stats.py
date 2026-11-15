@@ -497,3 +497,124 @@ class ActiveRuntimeTests(StatsFixture):
             module.run_agent("fake", "task", 2, nogit=True, save=False)
         self.assertEqual(self.row()["active_seconds"], 200)
         self.assertEqual(stats.read_stats()["tasks"], {"interrupted": 1})
+
+
+class ProviderAliasTests(StatsFixture):
+    def seed(self, tracker, provider, cost, seconds=None, model="test-model"):
+        # Insert actual historical spelling, bypassing today's write normalizer.
+        with stats._connect() as db:
+            db.execute("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (tracker.task_id, provider, model, cost, 1, 100, 40, 20, 5))
+            if seconds is not None:
+                db.execute("INSERT INTO runtime VALUES (?, ?, ?, ?, ?)",
+                           (tracker.task_id, provider, model, cost, seconds))
+
+    def test_legacy_and_current_usage_combine_without_inventing_timing(self):
+        tracker = stats.TaskTracker("abc")
+        self.seed(tracker, "openai", 0.211492, seconds=182.6, model="gpt-6.1-sol")
+        self.seed(tracker, "OpenAIBackend", 0.164811, model="gpt-6.1-sol")
+        for global_scope in (False, True):
+            rows = stats.read_stats(global_scope)["models"]
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["provider"], "openai")
+            self.assertAlmostEqual(row["cost"], 0.376303)
+            self.assertEqual(row["timed_cost"], 0.211492)
+            self.assertEqual(row["active_seconds"], 182.6)
+            for field, expected in (("calls", 2), ("input_tokens", 200),
+                                    ("cache_read_tokens", 80), ("output_tokens", 40),
+                                    ("reasoning_tokens", 10)):
+                self.assertEqual(row[field], expected)
+        for flags in ((), ("-v",), ("--global",), ("--global", "-v")):
+            text = self.report(*flags)
+            self.assertEqual(text.count("gpt-6.1-sol"), 1)
+            self.assertIn("$0.376303", text)
+            self.assertIn("$4.17", text)
+            self.assertNotIn("OpenAIBackend", text)
+
+    def test_runtime_aliases_combine_with_canonical_usage(self):
+        tracker = stats.TaskTracker("abc")
+        self.seed(tracker, "OpenAIBackend", 1, seconds=600)
+        self.seed(tracker, "openai", 2, seconds=1200)
+        row = stats.read_stats()["models"][0]
+        self.assertEqual(row["cost"], 3)
+        self.assertEqual(row["timed_cost"], 3)
+        self.assertEqual(row["active_seconds"], 1800)
+        self.assertIn("$6.00", self.report())
+
+    def test_runtime_and_usage_may_have_different_aliases(self):
+        tracker = stats.TaskTracker("abc")
+        self.seed(tracker, "OpenAIBackend", 1, seconds=600)
+        with stats._connect() as db:
+            db.execute("UPDATE runtime SET provider='openai'")
+        row = stats.read_stats()["models"][0]
+        self.assertEqual(row["provider"], "openai")
+        self.assertEqual(row["timed_cost"], 1)
+        self.assertEqual(row["active_seconds"], 600)
+
+    def test_all_known_backend_aliases_combine(self):
+        tracker = stats.TaskTracker("abc")
+        aliases = {
+            "OpenAIBackend": "openai", "AnthropicBackend": "anthropic",
+            "GeminiBackend": "gemini", "DeepSeekBackend": "deepseek",
+            "MinimaxBackend": "minimax", "KimiBackend": "kimi",
+            "CerebrasBackend": "cerebras", "LocalBackend": "local",
+            "OpenAICompatBackend": "openai-compatible",
+        }
+        for legacy, canonical in aliases.items():
+            self.seed(tracker, legacy, 1, seconds=100)
+            self.seed(tracker, canonical, 2, seconds=200)
+        rows = stats.read_stats()["models"]
+        self.assertEqual({row["provider"] for row in rows}, set(aliases.values()))
+        self.assertEqual(len(rows), len(aliases))
+        for row in rows:
+            self.assertEqual(row["cost"], 3)
+            self.assertEqual(row["calls"], 2)
+            self.assertEqual(row["timed_cost"], 3)
+            self.assertEqual(row["active_seconds"], 300)
+
+    def test_unknown_providers_and_different_models_stay_separate_and_sorted(self):
+        tracker = stats.TaskTracker("abc")
+        self.seed(tracker, "OpenAIBackend", 1)
+        self.seed(tracker, "openai", 2)
+        self.seed(tracker, "custom-proxy", 4)
+        self.seed(tracker, "openai-compatible", 0.5)
+        self.seed(tracker, "openai", 0.25, model="other")
+        rows = stats.read_stats()["models"]
+        self.assertEqual(
+            [(row["provider"], row["model"], row["cost"]) for row in rows],
+            [("custom-proxy", "test-model", 4), ("openai", "test-model", 3),
+             ("openai-compatible", "test-model", 0.5), ("openai", "other", 0.25)])
+
+    def test_legacy_database_without_runtime_stays_read_only(self):
+        tracker = stats.TaskTracker("abc")
+        self.seed(tracker, "OpenAIBackend", 1)
+        self.seed(tracker, "openai", 2)
+        with stats._connect() as db:
+            db.execute("DROP TABLE runtime")
+        path = stats.database_path()
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        rows = stats.read_stats()["models"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["cost"], 3)
+        self.assertEqual(rows[0]["active_seconds"], 0)
+        self.assertIn("—", self.report())
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+    def test_alias_normalization_preserves_folder_isolation(self):
+        tracker = stats.TaskTracker("one")
+        self.seed(tracker, "OpenAIBackend", 1, seconds=100)
+        self.folder = self.folder.parent / "other"
+        self.folder.mkdir()
+        self.identity = "b" * 64
+        (self.folder / ".agent").write_text("folder_hash: " + self.identity)
+        other = stats.TaskTracker("two")
+        self.seed(other, "openai", 2, seconds=200)
+        local_rows = stats.read_stats()["models"]
+        self.assertEqual(len(local_rows), 1)
+        self.assertEqual(local_rows[0]["cost"], 2)
+        self.assertEqual(local_rows[0]["active_seconds"], 200)
+        global_rows = stats.read_stats(True)["models"]
+        self.assertEqual(len(global_rows), 1)
+        self.assertEqual(global_rows[0]["cost"], 3)
+        self.assertEqual(global_rows[0]["active_seconds"], 300)

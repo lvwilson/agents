@@ -176,6 +176,9 @@ def read_stats(global_scope=False):
     where = "" if global_scope else " WHERE t.folder_hash=?"
     args = () if global_scope else (identity,)
     with _connect(read_only=True) as db:
+        # Older databases store backend class names. Canonicalize before
+        # grouping both tables, without mutating historical rows.
+        db.create_function("provider_name", 1, _provider_name, deterministic=True)
         tasks = dict(db.execute(
             "SELECT status, COUNT(*) FROM tasks t" + where + " GROUP BY status",
             args).fetchall())
@@ -183,21 +186,21 @@ def read_stats(global_scope=False):
             "SELECT COALESCE(SUM(interruptions),0) FROM tasks t" + where,
             args).fetchone()[0]
         models = [dict(row) for row in db.execute("""
-            SELECT u.provider, u.model, SUM(u.cost) cost, SUM(u.calls) calls,
+            SELECT provider_name(u.provider) provider, u.model, SUM(u.cost) cost, SUM(u.calls) calls,
                    SUM(u.input_tokens) input_tokens,
                    SUM(u.cache_read_tokens) cache_read_tokens,
                    SUM(u.output_tokens) output_tokens,
                    SUM(u.reasoning_tokens) reasoning_tokens
             FROM usage u JOIN tasks t ON u.task_id=t.id
-        """ + where + " GROUP BY u.provider, u.model ORDER BY cost DESC, u.model, u.provider",
+        """ + where + " GROUP BY provider_name(u.provider), u.model ORDER BY cost DESC, u.model, provider",
             args)]
         timed = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime'").fetchone():
             timed = {(row["provider"], row["model"]): row for row in db.execute(
-                """SELECT r.provider, r.model, SUM(r.cost) timed_cost,
+                """SELECT provider_name(r.provider) provider, r.model, SUM(r.cost) timed_cost,
                           SUM(r.seconds) active_seconds
                    FROM runtime r JOIN tasks t ON r.task_id=t.id"""
-                + where + " GROUP BY r.provider, r.model", args)}
+                + where + " GROUP BY provider_name(r.provider), r.model", args)}
         for row in models:
             timing = timed.get((row["provider"], row["model"]))
             row["active_seconds"] = timing["active_seconds"] if timing else 0
