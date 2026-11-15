@@ -1119,6 +1119,10 @@ class Agent:
 
         # Session management
         self.session_id = session_id or generate_session_id()
+        self._stats_enabled = True
+        self._stats_tracker = None
+        self._stats_task_id = None
+        self._stats_interrupted = False
         self.working_dir = os.getcwd()
 
         # Load configuration
@@ -1300,6 +1304,23 @@ class Agent:
         print_banner(self.client.display_name, self.compute_budget, platform.platform(),
                      self.client.context_window_size,
                      planning_mode=self.planning_mode)
+
+    def _start_stats(self, resume=False):
+        """Attach fresh-call accounting after optional session restoration."""
+        if not getattr(self, "_stats_enabled", False):
+            return
+        try:
+            from .stats import TaskTracker
+            self._stats_tracker = TaskTracker(
+                self.session_id, self._stats_task_id, resume=resume)
+            self._stats_task_id = self._stats_tracker.task_id
+            self.client.usage_callback = self._stats_tracker.record_usage
+        except Exception:
+            logging.warning("Could not start agent statistics", exc_info=True)
+
+    def _stats_update(self, method, *args):
+        from .stats import safely
+        safely(getattr(self, "_stats_tracker", None), method, *args)
 
     def _register_summarize_backend(self):
         """Wire the agent's LLM backend into the tools summarize module.
@@ -1769,10 +1790,16 @@ class Agent:
             The user's feedback text, or ``None`` if the user chose to
             exit (Ctrl+C in feedback mode).
         """
+        self._stats_interrupted = True
+        self._stats_update("interrupt")
         if partial_response:
             self.context.append(_form_message("assistant", partial_response))
         print_interrupt_feedback()
-        return get_user_feedback()
+        feedback = get_user_feedback()
+        if feedback is not None:
+            self._stats_interrupted = False
+            self._stats_update("finish", "unfinished")
+        return feedback
 
     def run(self):
         """Run the agent until completion or interruption.
@@ -1934,7 +1961,9 @@ class Agent:
         self.context.append(_form_message("user", BUDGET_WRAPUP_PROMPT))
         try:
             self._iterate(free_form=True)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, InterruptedResponse):
+            self._stats_interrupted = True
+            self._stats_update("interrupt")
             # Ctrl+C during the final turn: stop now; the session still
             # ends through the normal post-run pipeline.
             print_interrupted()
@@ -2047,6 +2076,7 @@ class Agent:
             # (resumed) legs, not just the last one.
             'iterations': self.iterations,
             'preserve_reasoning': getattr(self, 'preserve_reasoning', False),
+            'stats_task_id': getattr(self, '_stats_task_id', None),
         }
         save_session(self.session_id, self.working_dir, state)
 
@@ -2065,6 +2095,7 @@ class Agent:
         if getattr(self, "_agent_pool", None) is not None:
             self._agent_pool.preserve_reasoning = self.client.preserve_reasoning
         self.client.last_reasoning_context = {}
+        self._stats_task_id = data.get('stats_task_id')
         self.context = data['context']
         # Restore the original system prompt so the prompt cache
         # remains valid across resumed sessions.
@@ -2214,103 +2245,120 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
                 "session is not in planning mode.",
                 style="muted",
             )
-    else:
-        # Seed new sessions with a real first turn: explore directory.
-        agent._seed_first_turn()
-
-    agent.run()
-    # The completion block is not guaranteed to sit at context[-2]:
-    # if the agent's final reply ends with a Worklog line or a trailing
-    # Command, the loop runs one more iteration and the completion
-    # slides one message earlier.  Scan recent assistant messages
-    # newest-to-oldest so a correctly written completion is never
-    # reported as a failure merely because of its position.
-    completion_result = _find_latest_completion(agent.context)
-
-    completion = completion_result.text if completion_result else "Error"
-    success = completion_result.success if completion_result else False
-
-    # ── Episode memory ──────────────────────────────────────────────
-    # Prompt the agent for a short episode summary, store it, then
-    # squash old episodes if the threshold has been reached.
+    agent._start_stats(resume=restore)
     try:
-        episode_summary = agent._request_episode_summary()
-        if episode_summary:
-            add_episode(episode_summary, session_id=agent.session_id)
+        if not (restore and restore_sid):
+            # Seed new sessions with a real first turn: explore directory.
+            agent._seed_first_turn()
 
-            # After storing, check if we need to squash old episodes.
-            if get_episode_count() >= EPISODES_BEFORE_SQUASH:
-                squash_prompt = read_configuration("memory.yaml").get(
-                    "squash_prompt",
-                    "Compress these episode summaries into one concise paragraph.",
-                )
+        completion_start = len(agent.context) if restore else 0
+        agent.run()
+        # The completion block is not guaranteed to sit at context[-2]:
+        # if the agent's final reply ends with a Worklog line or a trailing
+        # Command, the loop runs one more iteration and the completion
+        # slides one message earlier.  Scan recent assistant messages
+        # newest-to-oldest so a correctly written completion is never
+        # reported as a failure merely because of its position.
+        completion_result = _find_latest_completion(agent.context[completion_start:])
 
-                def _squash(input_text: str) -> str:
-                    # One-shot side channel on the shared client (same
-                    # reasoning as the summarize wrapper above): restore
-                    # the main conversation's display token tracking when
-                    # done — cost/call_count still accumulate.
-                    saved = (agent.client.last_input_tokens,
+        completion = completion_result.text if completion_result else "Error"
+        success = completion_result.success if completion_result else False
+
+        # ── Episode memory ──────────────────────────────────────────────
+        # Prompt the agent for a short episode summary, store it, then
+        # squash old episodes if the threshold has been reached.
+        try:
+            episode_summary = agent._request_episode_summary()
+            if episode_summary:
+                add_episode(episode_summary, session_id=agent.session_id)
+
+                # After storing, check if we need to squash old episodes.
+                if get_episode_count() >= EPISODES_BEFORE_SQUASH:
+                    squash_prompt = read_configuration("memory.yaml").get(
+                        "squash_prompt",
+                        "Compress these episode summaries into one concise paragraph.",
+                    )
+
+                    def _squash(input_text: str) -> str:
+                        # One-shot side channel on the shared client (same
+                        # reasoning as the summarize wrapper above): restore
+                        # the main conversation's display token tracking when
+                        # done — cost/call_count still accumulate.
+                        saved = (agent.client.last_input_tokens,
+                                 agent.client.last_output_tokens,
+                                 agent.client.last_total_context_tokens)
+                        try:
+                            ctx = [_form_message("user",
+                                                 squash_prompt + "\n\n"
+                                                 + input_text)]
+                            result = agent.client.generate_response(
+                                "You are a concise summarizer.", ctx
+                            )
+                            agent.client.record_step_metrics()
+                            return result
+                        finally:
+                            (agent.client.last_input_tokens,
                              agent.client.last_output_tokens,
-                             agent.client.last_total_context_tokens)
-                    try:
-                        ctx = [_form_message("user",
-                                             squash_prompt + "\n\n"
-                                             + input_text)]
-                        result = agent.client.generate_response(
-                            "You are a concise summarizer.", ctx
-                        )
-                        agent.client.record_step_metrics()
-                        return result
-                    finally:
-                        (agent.client.last_input_tokens,
-                         agent.client.last_output_tokens,
-                         agent.client.last_total_context_tokens) = saved
+                             agent.client.last_total_context_tokens) = saved
 
-                squash_episodes(_squash)
-    except Exception as e:
-        logging.warning("Episode memory update failed: %s", e)
+                    squash_episodes(_squash)
+        except Exception as e:
+            logging.warning("Episode memory update failed: %s", e)
 
-    # Auto-commit if there are uncommitted changes and git is enabled
-    if not nogit and is_git_repo():
-        clean, _ = check_git_clean()
-        if not clean:
-            # Capture the file list up-front so the commit is not an
-            # unreviewable black box (risk: git add -A sweeps everything).
-            changed_files = get_all_changed_files()
-            commit_msg = agent.request_commit_message()
-            if commit_msg:
-                author_name = agent.model_name
-                author_email = f"agent@{platform.node()}"
-                ok, err = git_add_and_commit(commit_msg, author_name=author_name, author_email=author_email)
-                if ok:
-                    safe_console_print(f"  ⚡  Auto-committed: [green]{commit_msg}[/] [dim]by {author_name} <{author_email}>[/]", style="info")
-                    for changed in changed_files:
-                        safe_console_print(f"      {changed}", style="dim")
+        # Auto-commit if there are uncommitted changes and git is enabled
+        if not nogit and is_git_repo():
+            clean, _ = check_git_clean()
+            if not clean:
+                # Capture the file list up-front so the commit is not an
+                # unreviewable black box (risk: git add -A sweeps everything).
+                changed_files = get_all_changed_files()
+                commit_msg = agent.request_commit_message()
+                if commit_msg:
+                    author_name = agent.model_name
+                    author_email = f"agent@{platform.node()}"
+                    ok, err = git_add_and_commit(commit_msg, author_name=author_name, author_email=author_email)
+                    if ok:
+                        safe_console_print(f"  ⚡  Auto-committed: [green]{commit_msg}[/] [dim]by {author_name} <{author_email}>[/]", style="info")
+                        for changed in changed_files:
+                            safe_console_print(f"      {changed}", style="dim")
+                    else:
+                        safe_console_print(f"  ⚠  Auto-commit failed: {err}", style="warning")
+                        safe_console_print("  ⚠  Uncommitted changes remain in the working tree.", style="warning")
                 else:
-                    safe_console_print(f"  ⚠  Auto-commit failed: {err}", style="warning")
-                    safe_console_print("  ⚠  Uncommitted changes remain in the working tree.", style="warning")
-            else:
-                # The user must be told — a silent skip leaves dirty files
-                # they may never notice (e.g. budget exhausted, LLM down).
-                safe_console_print(
-                    "  ⚠  Uncommitted changes remain in the working tree "
-                    "(no commit message was generated).",
-                    style="warning",
-                )
+                    # The user must be told — a silent skip leaves dirty files
+                    # they may never notice (e.g. budget exhausted, LLM down).
+                    safe_console_print(
+                        "  ⚠  Uncommitted changes remain in the working tree "
+                        "(no commit message was generated).",
+                        style="warning",
+                    )
 
-    # Persist and display the final totals, including episode memory,
-    # optional compression, and commit-message generation above.
-    if save:
-        agent.save_context()
-    agent.print_final_summary()
+        agent._stats_update(
+            "finish", "interrupted" if getattr(agent, "_stats_interrupted", False)
+            else ("successful" if success else "failed"))
 
-    return completion, success, agent.session_id
+        # Persist and display the final totals, including episode memory,
+        # optional compression, and commit-message generation above.
+        if save:
+            agent.save_context()
+        agent.print_final_summary()
+
+        return completion, success, agent.session_id
+    except (KeyboardInterrupt, InterruptedResponse):
+        agent._stats_update("interrupt")
+        raise
+    except BaseException:
+        agent._stats_update("finish", "failed")
+        raise
+
 
 
 def main(argv=None):
     """Dispatch configuration commands, or parse arguments and run the agent."""
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "stats":
+        from .cli.stats_cli import main as stats_main
+        return stats_main(argv[1:])
     if argv and argv[0] == "model":
         from .cli.models_cli import main as models_main
         return models_main(argv[1:], default_scope="folder", prog="agent model")
@@ -2321,7 +2369,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Autonomous AI agent",
         epilog="Configure defaults: agent model set MODEL [--global] [--provider NAME]. "
-               "See agent model --help for model management commands.",
+               "See agent model --help for model management commands. Usage: agent stats [--global] [--verbose].",
     )
     parser.add_argument(
         'command', type=str, nargs='?',

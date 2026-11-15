@@ -340,12 +340,8 @@ class OpenAICompatBackend(LLMBackend):
 
         return self._run_with_retries(attempt)
 
-    # ── Public interface ─────────────────────────────────────────────
-
-    def generate_response(self, system_prompt: str, context: list[dict]) -> str:
-        self.last_reasoning_context = {}
-        text, usage = self._get_response(system_prompt, context)
-
+    def _record_response_usage(self, result) -> None:
+        _, usage = result
         if usage is not None:
             self.last_input_tokens = getattr(usage, "prompt_tokens", 0) or 0
             self.last_output_tokens = getattr(usage, "completion_tokens", 0) or 0
@@ -354,6 +350,14 @@ class OpenAICompatBackend(LLMBackend):
                 getattr(details, "cached_tokens", 0) or 0
                 if details
                 else 0
+            )
+
+            self.last_usage_input_tokens = self.last_input_tokens
+            self.last_usage_output_tokens = self.last_output_tokens
+            self.last_cache_read_tokens = cache_read
+            self.last_reasoning_tokens = (
+                getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", 0)
+                or getattr(usage, "reasoning_tokens", 0) or 0
             )
 
             self.last_total_context_tokens = (
@@ -373,12 +377,12 @@ class OpenAICompatBackend(LLMBackend):
                 self.last_output_tokens,
                 cache_read_tokens=0,
             )
-        # else: no usage on this call (local OpenAI-compatible servers
-        # that ignore stream_options, lost final chunk, …).  Keep the
-        # last known tracking values untouched: zeroing them makes the
-        # session context appear to collapse to ~0 mid-run and silently
-        # disables the context-usage guard for the rest of the session.
-        # Cost can't be computed without usage, so it isn't accumulated.
+
+    # ── Public interface ─────────────────────────────────────────────
+
+    def generate_response(self, system_prompt: str, context: list[dict]) -> str:
+        self.last_reasoning_context = {}
+        text, usage = self._get_response(system_prompt, context)
 
         self._emit_tool_calls()
 

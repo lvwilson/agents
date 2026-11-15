@@ -1,0 +1,274 @@
+"""Durable accounting and offline reporting regressions."""
+import contextlib
+import io
+import os
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest import TestCase, mock
+
+from agents import agents as module
+from agents import stats
+from agents.cli import stats_cli
+from tests.test_session_metrics import _make_agent
+
+
+def usage(**overrides):
+    result = dict(provider="OpenAIBackend", model="test-model", cost=0.125,
+                  input_tokens=100, cache_read_tokens=40,
+                  output_tokens=20, reasoning_tokens=5)
+    result.update(overrides)
+    return result
+
+
+class StatsFixture(TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.home = root / "home"
+        self.home.mkdir()
+        self.folder = root / "project"
+        self.folder.mkdir()
+        self.identity = "a" * 64
+        (self.folder / ".agent").write_text("folder_hash: " + self.identity + "\n")
+        for patch in (
+            mock.patch("pathlib.Path.home", return_value=self.home),
+            mock.patch("agents.memory.folder_hash", side_effect=lambda: self.identity),
+            mock.patch("agents.memory.folder_path", side_effect=lambda: str(self.folder)),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def report(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.dict(os.environ, {"COLUMNS": "220"}):
+            self.assertEqual(stats_cli.main(list(argv)), 0)
+        return out.getvalue()
+
+
+class StatisticsTests(StatsFixture):
+    def test_empty_report_does_not_create_files(self):
+        (self.folder / ".agent").unlink()
+        self.assertIn("No usage recorded", self.report())
+        self.assertFalse(stats.database_path().exists())
+        self.assertFalse((self.folder / ".agent").exists())
+
+    def test_tracking_aggregates_per_provider_and_model(self):
+        tracker = stats.TaskTracker("abc")
+        tracker.record_usage(usage())
+        tracker.record_usage(usage())
+        tracker.record_usage(usage(model="other"))
+        tracker.finish("successful")
+        report = stats.read_stats()
+        self.assertEqual(report["tasks"], {"successful": 1})
+        self.assertEqual(len(report["models"]), 2)
+        row = report["models"][0]
+        self.assertEqual(row["provider"], "openai")
+        self.assertEqual(row["cost"], 0.25)
+        self.assertEqual(row["calls"], 2)
+        self.assertEqual(row["input_tokens"], 200)
+        self.assertEqual(row["reasoning_tokens"], 10)
+
+    def test_global_and_folder_isolation(self):
+        stats.TaskTracker("one").record_usage(usage())
+        original = self.folder
+        self.folder = original.parent / "other"
+        self.folder.mkdir()
+        self.identity = "b" * 64
+        (self.folder / ".agent").write_text("folder_hash: " + self.identity)
+        stats.TaskTracker("two").record_usage(usage(cost=1))
+        self.assertEqual(stats.read_stats()["models"][0]["cost"], 1)
+        report = stats.read_stats(True)
+        self.assertEqual(report["models"][0]["cost"], 1.125)
+        self.assertEqual(report["tasks"], {"unfinished": 2})
+
+    def test_move_keeps_pinned_identity(self):
+        tracker = stats.TaskTracker("abc")
+        tracker.record_usage(usage())
+        moved = self.folder.parent / "moved"
+        self.folder.rename(moved)
+        self.folder = moved
+        self.assertEqual(stats.read_stats()["models"][0]["cost"], 0.125)
+        stats.TaskTracker("abc", tracker.task_id, resume=True)
+        self.assertEqual(sum(stats.read_stats()["tasks"].values()), 1)
+
+    def test_resume_uses_same_task_without_replaying_usage(self):
+        tracker = stats.TaskTracker("abc")
+        tracker.record_usage(usage())
+        tracker.interrupt()
+        resumed = stats.TaskTracker("abc", tracker.task_id, resume=True)
+        resumed.record_usage(usage(cost=0.5))
+        resumed.finish("successful")
+        report = stats.read_stats()
+        self.assertEqual(report["tasks"], {"successful": 1})
+        self.assertEqual(report["interruptions"], 1)
+        self.assertEqual(report["models"][0]["cost"], 0.625)
+
+    def test_resume_recovers_task_before_session_checkpoint(self):
+        tracker = stats.TaskTracker("abc")
+        tracker.record_usage(usage())
+        recovered = stats.TaskTracker("abc", resume=True)
+        self.assertEqual(recovered.task_id, tracker.task_id)
+        self.assertEqual(sum(stats.read_stats()["tasks"].values()), 1)
+
+    def test_new_task_with_same_session_id_does_not_merge(self):
+        first = stats.TaskTracker("abc")
+        second = stats.TaskTracker("abc")
+        self.assertNotEqual(first.task_id, second.task_id)
+
+    def test_foreign_folder_task_id_is_not_reused(self):
+        first = stats.TaskTracker("abc")
+        self.identity = "b" * 64
+        second = stats.TaskTracker("abc", first.task_id, resume=True)
+        self.assertNotEqual(first.task_id, second.task_id)
+
+    def test_cost_only_event_does_not_increment_calls_or_tokens(self):
+        tracker = stats.TaskTracker("abc")
+        tracker.record_usage(usage(cost=0.5, calls=0, input_tokens=0,
+                                   cache_read_tokens=0, output_tokens=0,
+                                   reasoning_tokens=0))
+        row = stats.read_stats()["models"][0]
+        self.assertEqual(row["calls"], 0)
+        self.assertEqual(row["cost"], 0.5)
+        self.assertEqual(row["input_tokens"], 0)
+
+    def test_concurrent_updates_are_additive(self):
+        tracker = stats.TaskTracker("abc")
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(lambda _: tracker.record_usage(usage()), range(30)))
+        row = stats.read_stats()["models"][0]
+        self.assertEqual(row["cost"], 30 * 0.125)
+        self.assertEqual(row["calls"], 30)
+        self.assertEqual(row["input_tokens"], 3000)
+
+    def test_default_report_hides_tokens(self):
+        stats.TaskTracker("abc").record_usage(usage())
+        text = self.report()
+        self.assertIn("test-model", text)
+        self.assertIn("$0.125000", text)
+        self.assertNotIn("Cache-read", text)
+        self.assertNotIn("Reasoning", text)
+
+    def test_verbose_report_includes_percentages(self):
+        stats.TaskTracker("abc").record_usage(usage())
+        text = self.report("--verbose")
+        for label in ("Read", "Cache-read", "Output", "Reasoning", "40.0%", "25.0%"):
+            self.assertIn(label, text)
+
+    def test_zero_token_usage_does_not_divide_by_zero(self):
+        stats.TaskTracker("abc").record_usage(
+            usage(input_tokens=0, cache_read_tokens=0,
+                  output_tokens=0, reasoning_tokens=0))
+        self.assertIn("0.125000", self.report("-v"))
+
+    def test_global_does_not_resolve_current_folder(self):
+        stats.TaskTracker("abc").record_usage(usage())
+        with mock.patch("agents.memory.folder_path", side_effect=AssertionError):
+            self.assertIn("all folders", self.report("--global"))
+
+    def test_report_does_not_modify_database(self):
+        stats.TaskTracker("abc").record_usage(usage())
+        path = stats.database_path()
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        stats.read_stats()
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+    def test_stats_dispatch_is_offline(self):
+        with mock.patch.object(module, "Agent", side_effect=AssertionError):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(module.main(["stats", "--global", "--verbose"]), 0)
+
+    def test_invalid_flags_rejected(self):
+        with self.assertRaises(SystemExit) as caught:
+            stats_cli.main(["--unknown"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_stats_errors_do_not_stop_agent(self):
+        tracker = mock.Mock()
+        tracker.interrupt.side_effect = OSError("disk full")
+        with self.assertLogs("agents.stats", level="WARNING"):
+            stats.safely(tracker, "interrupt")
+
+
+class LifecycleTests(StatsFixture):
+    def tracked_agent(self):
+        agent = _make_agent()
+        agent._stats_enabled = True
+        agent._stats_task_id = None
+        agent._stats_tracker = None
+        agent._stats_interrupted = False
+        agent._start_stats()
+        return agent
+
+    def test_backend_callback_attached(self):
+        agent = self.tracked_agent()
+        agent.client.usage_callback(usage())
+        self.assertEqual(stats.read_stats()["models"][0]["cost"], 0.125)
+
+    def test_pause_and_continue_counts_interruption_not_task(self):
+        agent = self.tracked_agent()
+        with mock.patch.object(module, "print_interrupt_feedback"), \
+                mock.patch.object(module, "get_user_feedback", return_value="continue"):
+            self.assertEqual(agent._enter_feedback_mode(), "continue")
+        report = stats.read_stats()
+        self.assertEqual(report["interruptions"], 1)
+        self.assertEqual(report["tasks"], {"unfinished": 1})
+        self.assertFalse(agent._stats_interrupted)
+
+    def test_pause_and_exit_sets_interrupted(self):
+        agent = self.tracked_agent()
+        with mock.patch.object(module, "print_interrupt_feedback"), \
+                mock.patch.object(module, "get_user_feedback", return_value=None):
+            agent._enter_feedback_mode()
+        self.assertTrue(agent._stats_interrupted)
+        self.assertEqual(stats.read_stats()["tasks"], {"interrupted": 1})
+
+    def test_task_id_persisted_and_restored(self):
+        agent = self.tracked_agent()
+        with mock.patch.object(module, "save_session") as saved:
+            agent.save_context()
+        state = saved.call_args.args[2]
+        self.assertEqual(state["stats_task_id"], agent._stats_task_id)
+        restored = _make_agent()
+        with mock.patch.object(module, "load_session", return_value=state):
+            restored.load_context(agent.session_id)
+        self.assertEqual(restored._stats_task_id, agent._stats_task_id)
+
+    def test_tracking_start_failure_is_nonfatal(self):
+        agent = _make_agent()
+        agent._stats_enabled = True
+        agent._stats_task_id = None
+        with mock.patch("agents.stats.TaskTracker", side_effect=OSError("disk full")), \
+                self.assertLogs(level="WARNING"):
+            agent._start_stats()
+
+    def test_finalization_interrupt_is_recorded(self):
+        agent = self.tracked_agent()
+        agent.run = mock.Mock()
+        agent._seed_first_turn = mock.Mock()
+        agent._request_episode_summary = mock.Mock(side_effect=KeyboardInterrupt)
+        with mock.patch.object(module, "Agent", return_value=agent):
+            with self.assertRaises(KeyboardInterrupt):
+                module.run_agent("fake", "task", 2, nogit=True)
+        self.assertEqual(stats.read_stats()["interruptions"], 1)
+        self.assertEqual(stats.read_stats()["tasks"], {"interrupted": 1})
+
+    def test_failed_resume_does_not_reuse_old_successful_completion(self):
+        agent = self.tracked_agent()
+        fence = "`" * 5
+        agent.context = [module._form_message(
+            "assistant", fence + "\nCompletion: old work\nSuccess: True\n" + fence)]
+        agent.run = mock.Mock()  # A run that fails before any new completion.
+        agent.load_context = mock.Mock()
+        agent._request_episode_summary = mock.Mock(return_value=None)
+        agent.print_final_summary = mock.Mock()
+        with mock.patch.object(module, "Agent", return_value=agent):
+            completion, success, _ = module.run_agent(
+                "fake", "task", 2, restore=True, session_id=agent.session_id,
+                nogit=True, save=False)
+        self.assertFalse(success)
+        self.assertEqual(completion, "Error")
+        self.assertEqual(stats.read_stats()["tasks"], {"failed": 1})
+

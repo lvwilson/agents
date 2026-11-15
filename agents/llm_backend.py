@@ -7,6 +7,7 @@ Backends are lazily loaded via the factory in ``backends/__init__.py``.
 
 from __future__ import annotations
 
+import logging
 import random
 import time
 from abc import ABC, abstractmethod
@@ -272,6 +273,16 @@ class LLMBackend(ABC):
     MODEL_DISPLAY_NAMES: dict[str, str] = {}
     MODEL_CONTEXT_WINDOWS: dict[str, int] = {}
 
+    # Optional usage integration; independent of step metrics.
+    # Generation events imply calls=1; cost-only events explicitly use calls=0
+    # and zero token counts (e.g. separately charged cache storage).
+    # Assign usage_callback(dict): cost is this attempt's cost delta (USD),
+    # input_tokens includes cache reads/writes, output_tokens includes reasoning.
+    # cache_read_tokens/reasoning_tokens are subsets, not additional tokens.
+    # Unreported counts are zero; provider is the concrete backend class name.
+    # Callback exceptions are logged and never cause API failure or retry.
+    usage_callback: Callable[[dict], None] | None = None
+
     # Default context window when the model isn't in MODEL_CONTEXT_WINDOWS.
     DEFAULT_CONTEXT_WINDOW: int = 256_000
 
@@ -322,7 +333,13 @@ class LLMBackend(ABC):
         # Never included in visible text or command parsing.
         self.last_reasoning_context: dict = {}
 
-        # Per-call token bookkeeping
+        self.usage_callback: Callable[[dict], None] | None = None
+        self.last_usage_input_tokens: int = 0
+        self.last_usage_output_tokens: int = 0
+        self.last_cache_read_tokens: int = 0
+        self.last_reasoning_tokens: int = 0
+
+        # Per-call token bookkeeping (display fields retain last known usage)
         self.last_input_tokens: int = 0
         self.last_output_tokens: int = 0
         self.last_total_context_tokens: int = 0
@@ -345,6 +362,8 @@ class LLMBackend(ABC):
         ``on_stream_end`` — those are managed by this method.
 
         On success, ``attempt_fn`` returns a result which is passed through.
+        ``_record_response_usage`` finalizes usage/cost before usage_callback
+        receives a fresh dict, even for internal calls without step metrics.
         On failure it should let exceptions propagate.
 
         Error classification is delegated to ``_classify_error``:
@@ -370,14 +389,29 @@ class LLMBackend(ABC):
             try:
                 fresh_start_time = time.monotonic()
                 self.last_reasoning_context = {}
+                self.last_usage_input_tokens = 0
+                self.last_usage_output_tokens = 0
+                self.last_cache_read_tokens = 0
+                self.last_reasoning_tokens = 0
+                cost_before = self.cost
                 sh.on_stream_start()
                 result = attempt_fn()
+                self._record_response_usage(result)
                 sh.on_stream_end()
                 # Record the wall-clock duration of the *final* (successful)
                 # generation so the agent can show live tokens/second.  Only
                 # success should update metrics — a failed/retried attempt is
                 # not a completed step.
                 self.last_call_duration = time.monotonic() - fresh_start_time
+                self._notify_usage({
+                    "cost": self.cost - cost_before,
+                    "input_tokens": self.last_usage_input_tokens,
+                    "cache_read_tokens": self.last_cache_read_tokens,
+                    "output_tokens": self.last_usage_output_tokens,
+                    "reasoning_tokens": self.last_reasoning_tokens,
+                    "model": self.model,
+                    "provider": type(self).__name__,
+                })
                 return result
 
             except KeyboardInterrupt:
@@ -447,6 +481,39 @@ class LLMBackend(ABC):
                         f"failed: {e}"
                     )
                     time.sleep(self.TRANSIENT_RETRY_DELAY)
+
+    def _notify_usage(self, usage: dict) -> None:
+        """Deliver an event without letting persistence errors trigger retries."""
+        callback = self.usage_callback
+        if callback is not None:
+            try:
+                callback(usage)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Backend usage_callback failed", exc_info=True
+                )
+
+    def _record_cost_only_usage(self, cost: float) -> None:
+        """Publish a separately charged cost, without another generation call."""
+        self._notify_usage({
+            "cost": cost,
+            "calls": 0,
+            "input_tokens": 0,
+            "cache_read_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "model": self.model,
+            "provider": type(self).__name__,
+        })
+
+    def _record_response_usage(self, result) -> None:
+        """Finalize API usage/cost before the shared success callback.
+
+        Providers override this hook. Usage-only counters are reset before
+        every attempt: unavailable counts are zero, never estimated. Input
+        includes cache reads/writes; output includes reasoning. Display
+        counters may retain their last known values when usage is absent.
+        """
 
     def _is_auth_error(self, error: Exception) -> bool:
         """Return True if *error* is an authentication failure (HTTP 401).

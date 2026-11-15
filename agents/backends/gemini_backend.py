@@ -225,7 +225,11 @@ class GeminiBackend(LLMBackend):
             token_count = (
                 getattr(usage, "total_token_count", 0) if usage else 0
             ) or self.last_input_tokens
-            self.cost += self._calculate_storage_cost(token_count, self.CACHE_TTL)
+            storage_cost = self._calculate_storage_cost(token_count, self.CACHE_TTL)
+            self.cost += storage_cost
+            # Provisioning happens before _run_with_retries snapshots cost.
+            # Report it independently, including when generation later fails.
+            self._record_cost_only_usage(storage_cost)
 
             return True
         except Exception as e:
@@ -461,12 +465,8 @@ class GeminiBackend(LLMBackend):
 
         return self._run_with_retries(attempt)
 
-    # ── Public interface ─────────────────────────────────────────────
-
-    def generate_response(self, system_prompt: str, context: list[dict]) -> str:
-        self.last_reasoning_context = {}
-        text, usage_metadata = self._get_response(system_prompt, context)
-
+    def _record_response_usage(self, result) -> None:
+        _, usage_metadata = result
         if usage_metadata is not None:
             self.last_input_tokens = getattr(usage_metadata, "prompt_token_count", 0) or 0
             self.last_output_tokens = (
@@ -484,6 +484,13 @@ class GeminiBackend(LLMBackend):
             # tokens.
             uncached_input = max(0, self.last_input_tokens - cache_read)
 
+            self.last_usage_input_tokens = self.last_input_tokens
+            self.last_usage_output_tokens = self.last_output_tokens
+            self.last_cache_read_tokens = cache_read
+            self.last_reasoning_tokens = (
+                getattr(usage_metadata, "thoughts_token_count", 0) or 0
+            )
+
             self.last_total_context_tokens = self.last_input_tokens + self.last_output_tokens
             self.peak_context_tokens = max(
                 self.peak_context_tokens, self.last_total_context_tokens
@@ -500,11 +507,12 @@ class GeminiBackend(LLMBackend):
                 self.last_input_tokens,
                 self.last_output_tokens,
             )
-        # else: no usage on this call — keep the last known tracking
-        # values untouched (zeroing them makes the session context appear
-        # to collapse to ~0 mid-run and silently disables the
-        # context-usage guard for the rest of the session).  Cost can't
-        # be computed without usage, so it isn't accumulated.
+
+    # ── Public interface ─────────────────────────────────────────────
+
+    def generate_response(self, system_prompt: str, context: list[dict]) -> str:
+        self.last_reasoning_context = {}
+        text, usage_metadata = self._get_response(system_prompt, context)
 
         self._emit_tool_calls()
 

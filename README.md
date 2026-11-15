@@ -278,6 +278,46 @@ or override without editing the file:
 
     agent -P cerebras -m qwen-3.8-27b "your task"
 
+### Persistent folder statistics
+
+```bash
+agent stats                    # Current folder: tasks, interruptions, per-model costs
+agent stats --global           # All tracked folders
+agent stats --verbose          # Also show tokens and cache/reasoning percentages
+agent stats --global --verbose
+```
+
+Statistics accumulate in `~/.agents/stats.db`, independently of expiring session
+files. They use the same persisted `.agent` folder identity as memory: Git
+subdirectories share their repository's totals, unrelated folders stay separate,
+and moving a folder together with its `.agent` preserves its statistics. Reports
+are offline and do not invoke a model or modify saved defaults.
+
+Each new agent session counts as one task. Resuming it reuses that task, without
+counting old costs again. Tasks show their latest outcome: successful, failed,
+interrupted, or unfinished. A pause for user feedback counts as one interruption,
+even when the user continues and later completes the task successfully. Sub-agent
+sessions count as separate tasks and contribute their own usage to the folder.
+Tasks killed before graceful shutdown may remain unfinished.
+
+Costs are in USD, broken down by provider and model. Usage is persisted after each
+reported API response, including summarization, episode-memory maintenance, and
+automatic commit-message generation on the session's shared client. Gemini's
+upfront cache-storage charges are also included without adding generation calls.
+Tracking applies to agent sessions; standalone utilities such as `agent-commit`
+are not included.
+
+With `--verbose` (or `-v`), **Read** is total input, including **Cache-read**.
+**Output** includes **Reasoning**, so these columns are subsets, not extra
+tokens to add together. **Cache read %** is cache-read / read × 100;
+**Reasoning %** is reasoning / output × 100. A zero denominator displays `—`.
+Token counts use provider-reported usage only: unavailable breakdowns remain
+zero rather than being estimated. Costs use the existing backend pricing
+calculations (including the existing Gemini cache-storage estimate), not an
+invoice reconciliation. Interrupted streams that return no final usage cannot
+be reconstructed. Tracking starts with this version; historical usage is not
+backfilled. Statistics-storage errors warn without stopping the task.
+
 ### Session Management
 
 Every invocation is assigned a short session ID (e.g. `a7x2`). The full conversation context, system prompt, and token/cost accounting are saved as a JSON file under `/tmp/agents-<username>/` when the agent finishes.

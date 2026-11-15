@@ -430,18 +430,24 @@ class AnthropicBackend(LLMBackend):
 
         return self._run_with_retries(attempt)
 
-    # ── Public interface ─────────────────────────────────────────────
-
-    def generate_response(self, system_prompt: str, context: list[dict]) -> str:
-        self.last_reasoning_context = {}
-        response = self._get_response(system_prompt, context)
-
+    def _record_response_usage(self, response) -> None:
         self.last_input_tokens = response.usage.input_tokens
         self.last_output_tokens = response.usage.output_tokens
 
         cache_creation = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
         cache_read = getattr(response.usage, "cache_read_input_tokens", 0) or 0
         total_input = self.last_input_tokens + cache_creation + cache_read
+
+        self.last_usage_input_tokens = total_input
+        self.last_usage_output_tokens = self.last_output_tokens
+        self.last_cache_read_tokens = cache_read
+        # Anthropic does not normally expose a thinking-token breakdown.
+        # Compatible endpoints may supply explicit reasoning usage.
+        self.last_reasoning_tokens = (
+            getattr(getattr(response.usage, "output_tokens_details", None),
+                    "reasoning_tokens", 0)
+            or getattr(response.usage, "reasoning_tokens", 0) or 0
+        )
 
         # Note: output_tokens already includes thinking tokens when
         # extended thinking is enabled — no separate addition needed.
@@ -460,6 +466,12 @@ class AnthropicBackend(LLMBackend):
             self.last_input_tokens + cache_creation + cache_read,
             self.last_output_tokens,
         )
+
+    # ── Public interface ─────────────────────────────────────────────
+
+    def generate_response(self, system_prompt: str, context: list[dict]) -> str:
+        self.last_reasoning_context = {}
+        response = self._get_response(system_prompt, context)
 
         # Surface native tool_use blocks — this harness executes textual
         # Command: lines, not API tool calls, so these would otherwise be
