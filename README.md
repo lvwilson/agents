@@ -124,9 +124,11 @@ The same online-routing rule applies to `agent-commit -o`.
 
 ### LLM-Generated Commits
 
-`agent-commit` asks the selected LLM to summarize the staged diff, then
-commits with that model identifier as the Git author and
-`agent@<hostname>` as its email, just like agent auto-commits:
+`agent-commit` and the agent's internal auto-commit use the same staging,
+review, message-extraction, and commit implementation. In both cases, the
+agent receives the actual staged diff and writes the commit message before
+Git creates the commit. The reviewing model identifier is the Git author,
+with `agent@<hostname>` as its email:
 
     agent-commit -m qwen-3.8-27b --tracked
     agent-commit -m gpt-6-astra --all
@@ -137,6 +139,11 @@ it, normal agent defaults apply (project/global configuration,
 environment, then provider default). This invokes the LLM even when
 `LOCAL_MODEL` is unset, and hosted requests may incur API charges.
 `-o` / `--online` disables local fallback.
+
+Only the reviewed index is committed: edits made to working files during
+review remain uncommitted, and index changes during review abort the commit.
+Diffs over 300,000 characters are rejected rather than silently truncated;
+split those changes into smaller commits.
 
 There is no filename-based fallback: if routing, backend initialization,
 or message generation fails, no commit is created and changes remain

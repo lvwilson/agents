@@ -88,7 +88,11 @@ def test_run_agent_recovers_each_lifecycle_interrupt(kind, stage):
             mock.patch.object(module, "is_git_repo", return_value=True), \
             mock.patch.object(module, "check_git_clean", return_value=(False, "")), \
             mock.patch.object(module, "get_all_changed_files", return_value=["a"]), \
-            mock.patch.object(module, "git_add_and_commit") as commit:
+            mock.patch.object(
+                module, "review_and_commit",
+                side_effect=lambda callback, files: mock.Mock(
+                    message=callback("staged diff", files)[0]),
+            ) as commit:
         with pytest.raises(type(error)) as raised:
             module.run_agent("fake", "task", 2)
     assert raised.value is error
@@ -240,7 +244,7 @@ def test_real_run_budget_interrupt_reaches_lifecycle_recovery(kind):
         stack.enter_context(mock.patch.object(module, "print_budget_exceeded"))
         stack.enter_context(mock.patch.object(module, "safe_console_print"))
         printed_error = stack.enter_context(mock.patch.object(module, "print_error"))
-        commit = stack.enter_context(mock.patch.object(module, "git_add_and_commit"))
+        commit = stack.enter_context(mock.patch.object(module, "review_and_commit"))
         with pytest.raises(type(error)) as raised:
             module.run_agent("fake", "task", 2)
         assert raised.value is error

@@ -1,11 +1,13 @@
 """Git utility functions for the agent harness.
 
-All git operations are performed silently by the harness — the agent
-itself is never made aware of them.
+The harness performs Git operations; an agent reviews the staged changes
+and supplies the message before either entry point creates a commit.
 """
 import os
 import subprocess
 import logging
+import platform
+from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +88,7 @@ def git_add_and_commit(
     author_name: str = "",
     author_email: str = "",
     files: list[str] | None = None,
+    stage: bool = True,
 ) -> tuple[bool, str]:
     """Stage changes and commit with the given message.
 
@@ -94,12 +97,15 @@ def git_add_and_commit(
         path: Working directory for git commands.
         author_name: Git author name (uses system default if empty).
         author_email: Git author email (uses system default if empty).
+        stage: If False, commit the existing index without re-staging.
         files: If given, stage only these specific files.  If None,
                stage all changes (``git add -A``).
 
     Returns (success, error_message).
     """
-    if files:
+    if not stage:
+        stderr, rc = "", 0
+    elif files:
         # '--' guards against filenames that start with a dash
         _, stderr, rc = _run_git("add", "--", *files, cwd=path)
     else:
@@ -112,7 +118,7 @@ def git_add_and_commit(
     commit_args = ["commit", "-m", message]
     if author_name:
         commit_args += ["--author", f"{author_name} <{author_email}>"]
-    if files:
+    if files and stage:
         commit_args += ["--"] + list(files)
 
     # Commit
@@ -160,3 +166,63 @@ def get_all_changed_files(path: str = ".") -> list[str]:
     }
 
     return sorted(tracked_modified | staged | untracked)
+
+
+
+def get_agent_author(model: str) -> tuple[str, str]:
+    """Identify commits by the model that reviewed the staged changes."""
+    return model, f"agent@{platform.node()}"
+
+
+@dataclass
+class CommitResult:
+    """Result of the shared agent-reviewed commit workflow."""
+    message: str | None
+    model: str
+    email: str
+    files: list[str]
+
+
+def review_and_commit(request_message, *, files=None, path=".") -> CommitResult:
+    """Stage changes, ask an agent to review them, and commit that exact index.
+
+    ``request_message(diff, files)`` returns (message, model). Errors and
+    interrupts leave staged changes intact and never fabricate a message.
+    Callers retain control over model routing and conversation context.
+    """
+    selected = list(files) if files is not None else get_all_changed_files(path)
+    if not selected:
+        return CommitResult(None, "", "", [])
+
+    def git(*args):
+        out, err, rc = _run_git(*args, cwd=path)
+        if rc:
+            raise RuntimeError(f"git {args[0]} failed: {err}")
+        return out
+
+    git("add", "--", *selected)
+    # Refuse unrelated staged content even if a caller omits its own preflight.
+    staged = set(filter(None, git("diff", "--cached", "--name-only", "-z").split("\0")))
+    reviewed = set(filter(None, git(
+        "diff", "--cached", "--name-only", "-z", "--", *selected
+    ).split("\0")))
+    if staged - reviewed:
+        raise ValueError("The index contains staged files outside the requested commit set.")
+    if not reviewed:
+        return CommitResult(None, "", "", selected)
+    tree = git("write-tree")
+    diff = git("diff", "--cached", "--no-ext-diff", "--no-textconv", "--", *selected)
+    message, model = request_message(diff, selected)
+    if not message or not message.strip():
+        raise ValueError("The model returned no usable commit message.")
+    if not model:
+        raise ValueError("The reviewing model identity is required.")
+    if git("write-tree") != tree:
+        raise RuntimeError("The staged changes changed during review; review them again.")
+    model, email = get_agent_author(model)
+    ok, err = git_add_and_commit(
+        message, path=path, author_name=model, author_email=email, stage=False
+    )
+    if not ok:
+        raise RuntimeError(err)
+    return CommitResult(message, model, email, selected)

@@ -82,7 +82,14 @@ class TestSessionFinalization(TestCase):
             patch("is_git_repo", return_value=True)
             patch("check_git_clean", return_value=(False, "dirty"))
             patch("get_all_changed_files", return_value=["file.py"])
-            patch("git_add_and_commit", side_effect=commit)
+            stack.enter_context(mock.patch(
+                "agents.git_utils.git_add_and_commit", side_effect=commit))
+            def fake_git(*args, **kwargs):
+                if args[0] == "diff":
+                    return ("file.py" if "--name-only" in args else "actual diff"), "", 0
+                return "tree", "", 0
+            stack.enter_context(mock.patch(
+                "agents.git_utils._run_git", side_effect=fake_git))
             saved_mock = patch("save_session", side_effect=saved)
             display = patch("print_summary", side_effect=displayed)
             stack.enter_context(mock.patch.object(module.time, "time", return_value=160))

@@ -42,8 +42,12 @@ from .cli.model_table import print_model_table
 from .git_utils import (
     is_git_repo,
     check_git_clean,
-    git_add_and_commit,
+    review_and_commit,
     get_all_changed_files,
+)
+from .commit_review import (
+    _extract_commit_message,  # Backwards-compatible import for callers.
+    request_commit_message as review_commit_message,
 )
 from .memory import (
     format_memory_view,
@@ -582,54 +586,6 @@ def _find_latest_completion(context, scan_limit=5):
     # successes.
     if newest_assistant_text is not None and END_SESSION_RE.search(newest_assistant_text):
         return CompletionResult(text="Task ended via end_session.", success=True)
-    return None
-
-
-#: Line prefixes the agent is trained to emit as turn scaffolding.
-#: None of these can be a real commit message, so they are skipped
-#: when falling back to a plain-line extraction.
-_COMMIT_MSG_SKIP_PREFIXES = (
-    "detailed thoughts",
-    "task:",
-    "end conditions:",
-    "worklog:",
-    "feedback:",
-    "command:",
-)
-
-
-def _extract_commit_message(text):
-    """Extract a commit message from the model's raw reply.
-
-    The agent is trained to open every turn with scaffolding such as
-    ``Detailed thoughts and Plans: …``, so the first raw line is almost
-    never the commit message — this once produced a real commit titled
-    "Detailed thoughts and Plans: Provide a concise git commit
-    message…", permanently poisoning the repo's history.
-
-    Extraction order:
-    1. First 5-backtick fenced block (what the prompt requests).
-    2. First 3-backtick fenced block (common model habit).
-    3. First non-empty line that isn't recognised scaffolding
-       (``Detailed thoughts``, ``Task:``, ``Worklog:``, …).
-
-    Returns the single-line message, or None if nothing usable found.
-    """
-    for fence in ("`" * 5, "`" * 3):
-        match = re.search(
-            re.escape(fence) + r"([\s\S]*?)" + re.escape(fence), text
-        )
-        if match:
-            block = match.group(1).strip()
-            if block:
-                return block.split("\n")[0].strip() or None
-    for line in text.split("\n"):
-        stripped = line.strip().strip("`").strip()
-        if not stripped:
-            continue
-        if stripped.lower().startswith(_COMMIT_MSG_SKIP_PREFIXES):
-            continue
-        return stripped
     return None
 
 
@@ -2011,45 +1967,28 @@ class Agent:
                 return msg["content"][0]["text"].strip()
         return None
 
-    def request_commit_message(self) -> str | None:
-        """Ask the LLM for a git commit message.
-
-        Appends a feedback message requesting a commit message and
-        runs one more iteration.
-
-        Returns the commit message string, or None if budget was
-        exhausted or no message was produced.
-        """
+    def request_commit_message(self, diff: str = "", files: list[str] | None = None) -> str | None:
+        """Review staged changes using the running agent's conversation."""
         if self.client.cost > self.compute_budget:
             return None
-        fence = "`" * 5
-        feedback = (
-            "Feedback: Your work has changed files in the repository. "
-            "Please provide a concise git commit message on a single "
-            "line, wrapped in five backticks on their own lines like "
-            f"this:\n{fence}\nyour commit message here\n{fence}\n"
-            "Do not include any other content or commands — no Task, "
-            "Worklog, or Detailed thoughts lines, just the fenced "
-            "commit message."
-        )
-        self.context.append(_form_message("user", feedback))
-        try:
+
+        def generate(prompt):
+            self.context.append(_form_message("user", prompt))
+            response_start = len(self.context)
             self._iterate(free_form=True)
+            # Never mistake an older assistant turn for a fresh message.
+            for msg in reversed(self.context[response_start:]):
+                if msg["role"] == "assistant":
+                    return msg["content"][0]["text"]
+            return None
+
+        try:
+            return review_commit_message(generate, diff, files or [])
         except (KeyboardInterrupt, InterruptedResponse):
             raise
         except Exception as e:
-            # A failure here (loop detection, retry exhaustion) must not
-            # crash the CLI after the session completed successfully.
             logging.warning("Commit-message iteration failed: %s", e)
             return None
-        # Extract the commit message from the last assistant response.
-        # The raw first line cannot be trusted (the model opens every
-        # turn with scaffolding), so use fenced-block extraction with a
-        # scaffolding-skipping fallback.
-        for msg in reversed(self.context):
-            if msg["role"] == "assistant":
-                return _extract_commit_message(msg["content"][0]["text"])
-        return None
 
     def save_context(self):
         """Save conversation context and token state to a JSON session file.
@@ -2324,24 +2263,25 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
                 # Capture the file list up-front so the commit is not an
                 # unreviewable black box (risk: git add -A sweeps everything).
                 changed_files = get_all_changed_files()
-                commit_msg = agent.request_commit_message()
-                if commit_msg:
-                    author_name = agent.model_name
-                    author_email = f"agent@{platform.node()}"
-                    ok, err = git_add_and_commit(commit_msg, author_name=author_name, author_email=author_email)
-                    if ok:
-                        safe_console_print(f"  ⚡  Auto-committed: [green]{commit_msg}[/] [dim]by {author_name} <{author_email}>[/]", style="info")
-                        for changed in changed_files:
+                try:
+                    result = review_and_commit(
+                        lambda diff, files: (
+                            agent.request_commit_message(diff, files), agent.model_name
+                        ),
+                        files=changed_files,
+                    )
+                    if result.message:
+                        safe_console_print(
+                            f"  ⚡  Auto-committed: [green]{result.message}[/] "
+                            f"[dim]by {result.model} <{result.email}>[/]", style="info")
+                        for changed in result.files:
                             safe_console_print(f"      {changed}", style="dim")
-                    else:
-                        safe_console_print(f"  ⚠  Auto-commit failed: {err}", style="warning")
-                        safe_console_print("  ⚠  Uncommitted changes remain in the working tree.", style="warning")
-                else:
-                    # The user must be told — a silent skip leaves dirty files
-                    # they may never notice (e.g. budget exhausted, LLM down).
+                except (KeyboardInterrupt, InterruptedResponse):
+                    raise
+                except Exception as exc:
+                    safe_console_print(f"  ⚠  Auto-commit failed: {exc}", style="warning")
                     safe_console_print(
-                        "  ⚠  Uncommitted changes remain in the working tree "
-                        "(no commit message was generated).",
+                        "  ⚠  Uncommitted changes remain in the working tree.",
                         style="warning",
                     )
 

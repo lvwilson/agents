@@ -6,6 +6,7 @@ from unittest import mock
 import pytest
 
 from agents.cli import commit_cli
+from agents import git_utils
 
 FENCE = "`" * 5
 
@@ -120,7 +121,7 @@ def test_real_commit_uses_llm_message_and_resolved_author(
     if "-m" in args:
         monkeypatch.setenv("LOCAL_MODEL", "stale-local-model")
         monkeypatch.setenv("AGENT_MODEL", "stale-env-model")
-    monkeypatch.setattr(commit_cli.platform, "node", lambda: "test-host")
+    monkeypatch.setattr(git_utils.platform, "node", lambda: "test-host")
     invoke(monkeypatch, *args)
     assert git("log", "-1", "--format=%s%n%an%n%ae").splitlines() == [
         "Describe actual changes", "qwen-3.8-27b", "agent@test-host",

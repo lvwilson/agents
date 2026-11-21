@@ -15,14 +15,13 @@ Usage
 
 import argparse
 import os
-import platform
 import sys
 
 from ..agents import (
-    _extract_commit_message,
     read_configuration,
     resolve_backend_target,
 )
+from ..commit_review import COMMIT_SYSTEM_PROMPT, request_commit_message
 from ..backends import create_backend
 from ..config import load_agent_config
 from ..ui import confirm_unresolved_model
@@ -31,24 +30,8 @@ from ..git_utils import (
     get_all_changed_files,
     get_staged_files,
     get_tracked_modified_files,
-    git_add_and_commit,
-    _run_git,
-)
-
-
-_BACKTICK = "`" * 5
-
-
-def _get_agent_author(model: str) -> tuple[str, str]:
-    """Use the resolved model identity, exactly as agent auto-commits do."""
-    return model, f"agent@{platform.node()}"
-
-
-COMMIT_SYSTEM_PROMPT = (
-    "You are a git commit message generator. You receive a unified diff "
-    "and must produce a single, concise commit message on one line. "
-    "Wrap the commit message in five backticks like in the following "
-    f"example.\n{_BACKTICK}\nCommit message here\n{_BACKTICK}"
+    review_and_commit,
+    get_agent_author as _get_agent_author,
 )
 
 
@@ -89,24 +72,13 @@ def _generate_commit_message(
     )
     client = create_backend(provider, model=model, base_url=base_url)
 
-    # Truncate diff to avoid overwhelming the context window
-    max_diff = 300_000
-    if len(diff) > max_diff:
-        diff = (
-            diff[:max_diff]
-            + f"\n\n... [diff truncated, {len(diff) - max_diff:,} more chars] ..."
-        )
+    def generate(prompt):
+        context = [
+            {"role": "user", "content": [{"type": "text", "text": prompt}]}
+        ]
+        return client.generate_response(COMMIT_SYSTEM_PROMPT, context)
 
-    file_list = ", ".join(os.path.basename(f) for f in files)
-    fence = "`" * 3
-    user_message = f"Files changed: {file_list}\n\n{fence}\n{diff}\n{fence}"
-
-    context = [
-        {"role": "user", "content": [{"type": "text", "text": user_message}]}
-    ]
-
-    response = client.generate_response(COMMIT_SYSTEM_PROMPT, context)
-    message = _extract_commit_message(response)
+    message = request_commit_message(generate, diff, files)
     if not message:
         raise ValueError("The model returned no usable commit message.")
     return message, model
@@ -188,53 +160,28 @@ def main():
             )
             sys.exit(1)
 
-    # Stage files first so we can get the diff
-    # ('--' guards against filenames that start with a dash)
-    _, stderr, rc = _run_git("add", "--", *files, cwd=".")
-    if rc != 0:
-        print(f"git add failed: {stderr}", file=sys.stderr)
-        sys.exit(1)
-
-    # Get the staged diff for the LLM (restricted to the target files
-    # so the message isn't polluted by unrelated staged changes)
-    diff, stderr, rc = _run_git("diff", "--cached", "--", *files, cwd=".")
-    if rc != 0:
-        print(f"git diff failed: {stderr}", file=sys.stderr)
-        sys.exit(1)
-    if not diff:
-        print("No staged changes to commit.")
-        return
-
-    # Generate commit message from the diff
     try:
-        message, resolved_model = _generate_commit_message(
-            diff, files, online=args.online, model=args.model
+        result = review_and_commit(
+            lambda diff, selected: _generate_commit_message(
+                diff, selected, online=args.online, model=args.model
+            ),
+            files=files,
         )
     except Exception as exc:
         print(
-            f"Commit message generation failed: {exc}\n"
+            f"Commit failed: {exc}\n"
             "No commit was created; changes remain staged.",
             file=sys.stderr,
         )
         sys.exit(1)
-    author_name, author_email = _get_agent_author(resolved_model)
 
-    # Commit (files are already staged)
-    ok, err = git_add_and_commit(
-        message,
-        author_name=author_name,
-        author_email=author_email,
-        files=files,
-    )
-
-    if ok:
-        print(f"Committed {len(files)} file(s) as {author_name} <{author_email}>:")
-        for f in files:
-            print(f"  {f}")
-        print(f'  "{message}"')
-    else:
-        print(f"Commit failed: {err}", file=sys.stderr)
-        sys.exit(1)
+    if not result.message:
+        print("No staged changes to commit.")
+        return
+    print(f"Committed {len(result.files)} file(s) as {result.model} <{result.email}>:")
+    for f in result.files:
+        print(f"  {f}")
+    print(f'  "{result.message}"')
 
 
 if __name__ == "__main__":
