@@ -40,9 +40,28 @@ agent = _make_agent()
 agent.client.stream_handler = RichStreamHandler()
 calls = 0
 
+if mode.startswith("browser"):
+    from agents.tools import web_browser as web
+    browser = web.get_browser()
+    browser.page.goto("data:text/html,<h1>interrupt regression</h1>")
+    from agents.tools import functions
+    def browser_probe():
+        # Accessing page also exercises dead-dispatcher recovery after a hard
+        # interruption in the preceding feedback cycle.
+        page = browser.page
+        print(f"BROWSER_READY_{calls}", flush=True)
+        while not (directory / f"release_{calls}").exists():
+            page.wait_for_timeout(25)
+        assert page.title() == ""
+        print(f"BROWSER_FINISHED_{calls}", flush=True)
+        return "browser step completed"
+    functions.browser_probe = browser_probe
+
 def generate(system, context):
     global calls
     calls += 1
+    if mode.startswith("browser") and calls <= 2:
+        return f"Browser cycle {calls}\nCommand: browser_probe\nCommand: stdout BROWSER_QUEUE_FINISHED"
     if mode == "repeat" and calls == 2:
         texts = [m["content"] for m in context if m["role"] == "user"]
         assert "terminal feedback" in str(texts), texts
@@ -96,6 +115,8 @@ except KeyboardInterrupt:
     print("CANCELLED", flush=True)
 finally:
     assert signal.getsignal(signal.SIGINT) is original
+    if mode.startswith("browser"):
+        web.close_browser()
     print("RUN_FINISHED", flush=True)
 """
 
@@ -201,7 +222,7 @@ def test_ctrl_c_accepts_feedback_and_resumes(terminal, tmp_path, mode, piped):
     child.send(b"terminal feedback\n")
     child.expect("FEEDBACK_ACCEPTED")
     child.expect("RUN_FINISHED")
-    assert b"Traceback" not in child.output
+    assert b"Traceback" not in child.output, child.output.decode(errors="replace")
     assert b"CANCELLED" not in child.output
 
 
@@ -221,7 +242,7 @@ def test_ctrl_c_at_feedback_exits(terminal, tmp_path, mode):
     child.expect("CANCELLED")
     child.expect("RUN_FINISHED")
     assert b"FEEDBACK_ACCEPTED" not in child.output
-    assert b"Traceback" not in child.output
+    assert b"Traceback" not in child.output, child.output.decode(errors="replace")
 
 
 def test_feedback_can_pause_and_resume_again(terminal):
@@ -238,4 +259,50 @@ def test_feedback_can_pause_and_resume_again(terminal):
         child.output = b""
         child.expect(ready)
     child.expect("RUN_FINISHED")
-    assert b"Traceback" not in child.output
+    assert b"Traceback" not in child.output, child.output.decode(errors="replace")
+
+
+@pytest.mark.parametrize("piped", [False, True])
+@pytest.mark.parametrize("hard", [False, True])
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("exit_at_feedback", [False, True])
+def test_browser_interrupt_resets_after_feedback(
+        terminal, tmp_path, monkeypatch, piped, hard, persistent,
+        exit_at_feedback):
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).exists():
+            pytest.skip("bundled Chromium not installed")
+    monkeypatch.setenv("WEB_CHANNEL", "chromium")
+    monkeypatch.setenv("WEB_PROXY", "")
+    monkeypatch.setenv("WEB_PROXY_FILE", "")
+    monkeypatch.setenv(
+        "WEB_BROWSER_PROFILE", str(tmp_path / "profile") if persistent else "")
+    child = terminal("browser", piped)
+    for cycle in (1, 2):
+        child.expect(f"BROWSER_READY_{cycle}")
+        child.send(b"\x03")
+        child.expect("will pause after current step")
+        if hard:
+            child.send(b"\x03")
+            child.expect("Stopping current work")
+        else:
+            (tmp_path / f"release_{cycle}").touch()
+            child.expect(f"BROWSER_FINISHED_{cycle}")
+            child.expect("BROWSER_QUEUE_FINISHED")
+        child.expect("Feedback:")
+        if hard:
+            assert b"BROWSER_QUEUE_FINISHED" not in child.output
+        else:
+            assert b"Stopping current work" not in child.output
+        assert b"TargetClosedError" not in child.output
+        child.output = b""
+        if cycle == 2 and exit_at_feedback:
+            child.send(b"\x03")
+            child.expect("CANCELLED")
+            break
+        child.send(b"terminal feedback\n")
+    if not exit_at_feedback:
+        child.expect("FEEDBACK_ACCEPTED")
+    child.expect("RUN_FINISHED")
+    assert b"Traceback" not in child.output, child.output.decode(errors="replace")

@@ -193,3 +193,57 @@ def test_explicit_close_reports_interrupt_after_stopping_driver():
         browser.close(raise_on_interrupt=True)
     playwright.stop.assert_called_once()
     assert browser._playwright is None
+
+
+
+def test_browser_loop_handles_only_abandoned_sync_task_results():
+    import asyncio
+    from types import SimpleNamespace
+    loop = asyncio.new_event_loop()
+    reports = []
+    loop.set_exception_handler(lambda loop, context: reports.append(context))
+    async def fail():
+        raise RuntimeError("abandoned browser call")
+    abandoned = loop.create_task(fail())
+    abandoned.__pw_stack__ = []
+    unrelated = loop.create_task(fail())
+    try:
+        web._configure_browser_loop(SimpleNamespace(_loop=loop))
+        loop.run_until_complete(asyncio.sleep(0))
+        handler = loop.get_exception_handler()
+        handler(loop, {"future": abandoned})
+        assert not abandoned._log_traceback
+        handler(loop, {"future": unrelated})
+        assert reports == [{"future": unrelated}]
+    finally:
+        unrelated.exception()
+        loop.close()
+
+
+def test_browser_loop_handles_finalized_closed_target_task():
+    import asyncio
+    from types import SimpleNamespace
+    from playwright._impl._errors import TargetClosedError
+
+    loop = asyncio.new_event_loop()
+    reports = []
+    loop.set_exception_handler(lambda loop, context: reports.append(context))
+
+    async def fail():
+        raise TargetClosedError("interrupted browser call")
+
+    # GC clears custom task markers before invoking the loop handler. Its
+    # coroutine code and exception type still identify the closed browser call.
+    fail.__code__ = fail.__code__.replace(
+        co_filename="/installed/playwright/_impl/_page.py")
+    abandoned = loop.create_task(fail())
+    try:
+        web._configure_browser_loop(SimpleNamespace(_loop=loop))
+        loop.run_until_complete(asyncio.sleep(0))
+        loop.get_exception_handler()(loop, {
+            "future": abandoned, "exception": abandoned._exception})
+        assert not abandoned._log_traceback
+        assert not reports
+    finally:
+        abandoned.exception()
+        loop.close()

@@ -9,6 +9,7 @@ Exposes two tiers of commands:
   ``browse_type``): stateful commands for forms, logins, and SPAs.
 """
 
+import asyncio
 import hashlib
 import json
 import os
@@ -59,6 +60,38 @@ def _cancel_pending_calls(playwright):
             callback.future.cancel()
     except (AttributeError, TypeError):
         pass
+
+
+def _configure_browser_loop(playwright):
+    """Handle results abandoned when Ctrl-C unwinds Playwright's sync API."""
+    loop = getattr(playwright, "_loop", None)
+    if not isinstance(loop, asyncio.AbstractEventLoop):
+        return
+    previous = loop.get_exception_handler()
+
+    def handle_exception(loop, context):
+        task = context.get("task") or context.get("future")
+        error = context.get("exception")
+        if isinstance(task, asyncio.Task):
+            code = getattr(task.get_coro(), "cr_code", None)
+            source = getattr(code, "co_filename", "").replace(chr(92), "/")
+            # GC can clear custom task attributes before reporting the error,
+            # so the sync-call marker alone is not sufficient here.
+            closed_browser_call = (
+                type(error).__name__ == "TargetClosedError"
+                and type(error).__module__.startswith("playwright.")
+                and "/playwright/_impl/" in source
+            )
+            if hasattr(task, "__pw_stack__") or closed_browser_call:
+                if task.done() and not task.cancelled():
+                    task.exception()
+                return
+        if previous is not None:
+            previous(loop, context)
+        else:
+            loop.default_exception_handler(context)
+
+    loop.set_exception_handler(handle_exception)
 
 
 def _driver_descendants(pid):
@@ -432,6 +465,7 @@ class WebBrowser:
 
         if self._playwright is None:
             self._playwright = sync_playwright().start()
+            _configure_browser_loop(self._playwright)
 
         # Phase 2 -- fingerprint hardening.
         #
@@ -584,32 +618,40 @@ class WebBrowser:
         never crash the agent.  A *bundled* launch failure is a real
         environment problem and propagates.
         """
+        # The agent owns Ctrl-C escalation. Playwright otherwise closes the
+        # browser on the FIRST terminal SIGINT, even when Python only requests
+        # a soft pause. Hard cancellation and shutdown use our bounded cleanup.
         primary = "chrome" if channel in ("auto", "chrome") else None
         try:
             return self._playwright.chromium.launch(
-                headless=True, channel=primary, args=args)
+                headless=True, channel=primary, args=args,
+                handle_sigint=False)
         except Exception as e:
             if primary != "chrome":
                 raise  # bundled is the floor: genuine environment failure
             _warn(f"WEB_CHANNEL={channel}: 'chrome' launch failed ({e}); "
                   "falling back to bundled Chromium")
             return self._playwright.chromium.launch(
-                headless=True, channel=None, args=args)
+                headless=True, channel=None, args=args,
+                handle_sigint=False)
 
     def _launch_persistent(self, channel, ctx_kwargs):
         """``chromium.launch_persistent_context`` with the same fallback
         as :meth:`_chromium_launch`."""
+        # The agent owns Ctrl-C escalation. Playwright otherwise closes the
+        # browser on the FIRST terminal SIGINT, even when Python only requests
+        # a soft pause. Hard cancellation and shutdown use our bounded cleanup.
         primary = "chrome" if channel in ("auto", "chrome") else None
         try:
             return self._playwright.chromium.launch_persistent_context(
-                **dict(ctx_kwargs, channel=primary))
+                **dict(ctx_kwargs, channel=primary, handle_sigint=False))
         except Exception as e:
             if primary != "chrome":
                 raise  # bundled is the floor: genuine environment failure
             _warn(f"WEB_CHANNEL={channel}: 'chrome' launch failed ({e}); "
                   "falling back to bundled Chromium")
             return self._playwright.chromium.launch_persistent_context(
-                **dict(ctx_kwargs, channel=None))
+                **dict(ctx_kwargs, channel=None, handle_sigint=False))
 
     def _rotate_proxy(self):
         """Round-robin to the next proxy and rebuild context+page for it.
