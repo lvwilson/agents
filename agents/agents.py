@@ -1895,10 +1895,6 @@ class Agent:
                 # Restore default handler while checking flags / feedback
                 signal.signal(signal.SIGINT, original_sigint)
 
-                if self.client.cost > self.compute_budget:
-                    self._run_budget_wrap_up()
-                    break
-
                 # First Ctrl+C was pressed — iteration finished normally,
                 # now pause for user feedback.
                 if self._interrupt_requested:
@@ -1908,6 +1904,13 @@ class Agent:
                         raise KeyboardInterrupt
                     self.context.append(_form_message("user", feedback))
                     running = True
+
+                # A requested pause takes precedence over automatic wrap-up:
+                # let the user provide feedback (or exit without more calls).
+                # Continuing does not waive the session's budget limit.
+                if self.client.cost > self.compute_budget:
+                    self._run_budget_wrap_up()
+                    break
 
         except (KeyboardInterrupt, InterruptedResponse):
             # Interruptions outside the iteration handlers (feedback, budget

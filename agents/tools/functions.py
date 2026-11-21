@@ -12,6 +12,7 @@ import io
 import os
 import pty
 import pwd
+import signal
 import subprocess
 import sys
 import threading
@@ -84,7 +85,12 @@ def terminate_process():
     global _process
     if _process:
         print("Terminating process...", file=_get_tty())
-        _process.terminate()
+        try:
+            # Shell tools own a separate session. Never signal the agent's
+            # foreground process group (which also owns feedback input).
+            os.killpg(_process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
 
 
 # ── Shell helpers ───────────────────────────────────────────────────
@@ -135,6 +141,8 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
     try:
         output = []
         success = False
+        master_fd = slave_fd = None
+        output_thread = None
         try:
             master_fd, slave_fd = pty.openpty()
             # Use backtick content as the command if provided (multi-line
@@ -154,22 +162,51 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
             popen_kwargs = dict(
                 shell=True, stdin=slave_fd, stdout=slave_fd,
                 stderr=slave_fd, text=True, close_fds=True,
+                start_new_session=True,
             )
             if shell_path:
                 popen_kwargs["executable"] = shell_path
 
             _process = subprocess.Popen(stripped_command, **popen_kwargs)
             os.close(slave_fd)
+            slave_fd = None
 
-            output_thread = threading.Thread(target=_read_output, args=(master_fd, output))
+            output_thread = threading.Thread(
+                target=_read_output, args=(master_fd, output), daemon=True)
             output_thread.start()
             success = _process.wait() == 0
             output_thread.join()
-            os.close(master_fd)
         except KeyboardInterrupt:
-            pass
+            # Do not turn cancellation into an ordinary tool result: doing so
+            # executes the remaining queued commands before feedback.
+            try:
+                terminate_process()
+                if _process is not None:
+                    try:
+                        _process.wait(timeout=0.3)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    finally:
+                        # The shell may have exited while a descendant still
+                        # owns the PTY. Kill the entire owned group in that case.
+                        try:
+                            os.killpg(_process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    _process.wait(timeout=0.3)
+                if output_thread is not None:
+                    output_thread.join(timeout=0.5)
+            except Exception:
+                # Cleanup is best-effort, but cancellation must never become
+                # a normal tool result that resumes the command queue.
+                pass
+            raise
+        finally:
+            _process = None
+            for fd in (slave_fd, master_fd):
+                if fd is not None:
+                    os.close(fd)
 
-        _process = None
         combined_output = "".join(output)
         return ToolOutput(combined_output if combined_output else "ok", success)
     except subprocess.CalledProcessError as e:
