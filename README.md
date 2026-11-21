@@ -366,6 +366,21 @@ The agent supports a three-tier interrupt system so you can pause, redirect, or 
 
 In feedback mode you can type new instructions to redirect the agent, or press Ctrl+C to exit. Partial LLM output from an interrupted stream is preserved in the conversation context so nothing is lost.
 
+Outside the running-step/feedback loop (including startup, session restoration,
+episode summaries, compression, auto-commit preparation, saving, and final
+display), Ctrl+C exits cleanly with status 130 instead of a traceback.
+Interrupted sessions are saved best-effort for resuming; an interrupted restore
+does not overwrite the existing session. No further summary or commit-message
+requests are made after an interruption escapes the run loop.
+
+Browser resources are explicitly closed before CLI exit, with an exit-handler
+fallback. Shutdown allows three seconds for graceful context/browser/driver
+cleanup, then terminates the owned Playwright driver; after another half-second
+it force-stops an unresponsive driver (and its descendants on Linux). Ctrl+C
+during browser teardown skips further browser-close requests and stops the
+driver without an exit-handler traceback. Forced cleanup may not flush the
+latest persistent-profile changes.
+
 ### Git Integration
 
 When the working directory is a Git repository, the harness provides two safety features:

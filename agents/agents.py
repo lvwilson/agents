@@ -1875,8 +1875,7 @@ class Agent:
                     signal.signal(signal.SIGINT, original_sigint)
                     feedback = self._enter_feedback_mode(ir.partial_text)
                     if feedback is None:
-                        print_interrupted()
-                        break
+                        raise KeyboardInterrupt
                     self.context.append(_form_message("user", feedback))
                     running = True
                     continue
@@ -1888,8 +1887,7 @@ class Agent:
                     signal.signal(signal.SIGINT, original_sigint)
                     feedback = self._enter_feedback_mode()
                     if feedback is None:
-                        print_interrupted()
-                        break
+                        raise KeyboardInterrupt
                     self.context.append(_form_message("user", feedback))
                     running = True
                     continue
@@ -1907,11 +1905,14 @@ class Agent:
                     self._interrupt_requested = False
                     feedback = self._enter_feedback_mode()
                     if feedback is None:
-                        print_interrupted()
-                        break
+                        raise KeyboardInterrupt
                     self.context.append(_form_message("user", feedback))
                     running = True
 
+        except (KeyboardInterrupt, InterruptedResponse):
+            # Interruptions outside the iteration handlers (feedback, budget
+            # wrap-up, etc.) belong to run_agent's best-effort recovery path.
+            raise
         except Exception as e:
             print_error(e, traceback.format_exc())
         finally:
@@ -1962,12 +1963,9 @@ class Agent:
         try:
             self._iterate(free_form=True)
         except (KeyboardInterrupt, InterruptedResponse):
-            self._stats_interrupted = True
-            self._stats_update("interrupt")
-            # Ctrl+C during the final turn: stop now; the session still
-            # ends through the normal post-run pipeline.
-            print_interrupted()
-            return
+            # Stop immediately; run_agent records the interruption and saves
+            # context without running episode or commit finalization.
+            raise
         except Exception as e:
             # A failed wrap-up (loop guard, repeated blank turns, …)
             # must not crash an otherwise-finished session.
@@ -1999,6 +1997,8 @@ class Agent:
         self.context.append(_form_message("user", feedback))
         try:
             self._iterate(free_form=True)
+        except (KeyboardInterrupt, InterruptedResponse):
+            raise
         except Exception as e:
             logging.warning("Episode-summary iteration failed: %s", e)
             return None
@@ -2031,6 +2031,8 @@ class Agent:
         self.context.append(_form_message("user", feedback))
         try:
             self._iterate(free_form=True)
+        except (KeyboardInterrupt, InterruptedResponse):
+            raise
         except Exception as e:
             # A failure here (loop detection, retry exhaustion) must not
             # crash the CLI after the session completed successfully.
@@ -2236,17 +2238,20 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
                   cli_local=cli_local, cli_online=cli_online, base_url=base_url,
                   preserve_reasoning=preserve_reasoning)
 
-    if restore and restore_sid:
-        agent.load_context(restore_sid)
-        if planning_mode and not agent.planning_mode:
-            # The saved session's flag is authoritative on resume.
-            safe_console_print(
-                "  Note: -p is ignored when resuming — this saved "
-                "session is not in planning mode.",
-                style="muted",
-            )
-    agent._start_stats(resume=restore)
+    # Never overwrite a saved session if restoration was interrupted midway.
+    context_ready = not (restore and restore_sid)
     try:
+        if restore and restore_sid:
+            agent.load_context(restore_sid)
+            context_ready = True
+            if planning_mode and not agent.planning_mode:
+                # The saved session's flag is authoritative on resume.
+                safe_console_print(
+                    "  Note: -p is ignored when resuming — this saved "
+                    "session is not in planning mode.",
+                    style="muted",
+                )
+        agent._start_stats(resume=restore)
         if not (restore and restore_sid):
             # Seed new sessions with a real first turn: explore directory.
             agent._seed_first_turn()
@@ -2303,6 +2308,8 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
                              agent.client.last_total_context_tokens) = saved
 
                     squash_episodes(_squash)
+        except (KeyboardInterrupt, InterruptedResponse):
+            raise
         except Exception as e:
             logging.warning("Episode memory update failed: %s", e)
 
@@ -2346,7 +2353,20 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
 
         return completion, success, agent.session_id
     except (KeyboardInterrupt, InterruptedResponse):
-        agent._stats_update("interrupt")
+        agent._stats_interrupted = True
+        # No episode/commit requests or display on this path. Each recovery
+        # operation is best-effort and independent: a second Ctrl-C (or an
+        # unavailable stats/session store) must not mask the original interrupt
+        # or prevent the other operation from being attempted.
+        try:
+            agent._stats_update("interrupt")
+        except (Exception, KeyboardInterrupt):
+            pass
+        if save and context_ready:
+            try:
+                agent.save_context()
+            except (Exception, KeyboardInterrupt):
+                pass
         raise
     except BaseException:
         agent._stats_update("finish", "failed")
@@ -2355,6 +2375,31 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
 
 
 def main(argv=None):
+    """Handle interruptions across dispatch, startup, run, and cleanup."""
+    try:
+        try:
+            return _main(argv)
+        finally:
+            # Close while Python and Playwright are still fully alive, rather
+            # than relying on interpreter teardown. Do not start a browser.
+            browser_module = sys.modules.get(__package__ + ".tools.web_browser")
+            if browser_module is not None:
+                try:
+                    browser_module.close_browser(raise_on_interrupt=True)
+                except (KeyboardInterrupt, InterruptedResponse):
+                    raise
+                except Exception:
+                    pass
+    except (KeyboardInterrupt, InterruptedResponse):
+        # Reporting is best-effort too, including another Ctrl-C while writing.
+        try:
+            print_interrupted()
+        except (Exception, KeyboardInterrupt):
+            pass
+        return 130
+
+
+def _main(argv=None):
     """Dispatch configuration commands, or parse arguments and run the agent."""
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "stats":

@@ -16,6 +16,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agents import agents as agents_module  # noqa: E402
+from agents.llm_backend import InterruptedResponse  # noqa: E402
 from agents.agents import Agent, BUDGET_WRAPUP_PROMPT, _find_latest_completion  # noqa: E402
 
 _FAKE_CONFIG = {
@@ -149,6 +150,22 @@ class TestBudgetWrapUp(unittest.TestCase):
         agent._iterate = mock.Mock(side_effect=fake_iterate)
         # Must not propagate: run() finishes cleanly.
         _run(agent, stdout_isatty=True)
+
+    def test_wrap_up_interruptions_propagate_without_local_recovery(self):
+        for error in (KeyboardInterrupt(), InterruptedResponse("partial")):
+            with self.subTest(kind=type(error).__name__):
+                agent = _make_agent()
+                agent._iterate = mock.Mock(side_effect=error)
+                agent._stats_update = mock.Mock()
+                with mock.patch.object(agents_module, "print_budget_exceeded"), \
+                     mock.patch.object(agents_module, "safe_console_print"), \
+                     mock.patch.object(agents_module, "print_interrupted") as interrupted:
+                    with self.assertRaises(type(error)) as raised:
+                        agent._run_budget_wrap_up()
+                self.assertIs(raised.exception, error)
+                agent._iterate.assert_called_once_with(free_form=True)
+                agent._stats_update.assert_not_called()
+                interrupted.assert_not_called()
 
     def test_no_stdout_dump_when_on_terminal(self):
         agent = _make_agent()

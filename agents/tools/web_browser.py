@@ -14,12 +14,95 @@ import json
 import os
 import random
 import re
+import signal
 import sys
+import threading
 import atexit
 import time
 import urllib.parse
 
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+
+
+# One deadline for the whole shutdown, not one timeout per page/context.
+# Playwright's synchronous close()/stop() APIs have no timeout parameter.
+_BROWSER_CLOSE_TIMEOUT = 3.0
+_DRIVER_KILL_GRACE = 0.5
+
+
+def _driver_process(playwright):
+    """Capture the owned driver before clearing handles.
+
+    Playwright exposes no public force-stop API. Keep this private transport
+    lookup isolated and tolerate implementation changes.
+    """
+    try:
+        proc = playwright._impl_obj._connection._transport._proc
+        if isinstance(proc.pid, int) and proc.pid > 0:
+            return proc
+    except (AttributeError, TypeError):
+        pass
+    return None
+
+
+def _dispatcher_dead(playwright):
+    """Whether a hard interrupt made further synchronous API calls unsafe."""
+    return getattr(getattr(playwright, "_dispatcher_fiber", None),
+                   "dead", False) is True
+
+
+def _cancel_pending_calls(playwright):
+    """Discard interrupted protocol waits before terminating their transport."""
+    try:
+        callbacks = playwright._impl_obj._connection._callbacks
+        for callback in list(callbacks.values()):
+            callback.future.cancel()
+    except (AttributeError, TypeError):
+        pass
+
+
+def _driver_descendants(pid):
+    """Linux fallback: snapshot only descendants of our driver, never peers."""
+    descendants = []
+    try:
+        with open(f"/proc/{pid}/task/{pid}/children") as handle:
+            children = [int(value) for value in handle.read().split()]
+        for child in children:
+            descendants.extend(_driver_descendants(child))
+            descendants.append(child)
+    except (OSError, ValueError):
+        pass
+    return descendants
+
+
+def _kill_driver(proc):
+    """Last resort after graceful shutdown stalled. No Playwright API calls."""
+    # Kill descendants first so an unresponsive driver cannot orphan Chromium.
+    # Do not kill a process group: the driver may share the agent/shell's group.
+    if proc.returncode is not None:
+        return
+    for pid in _driver_descendants(proc.pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _shutdown_watchdog(proc, done):
+    """Unblock synchronous protocol waits without crossing greenlet threads."""
+    if done.wait(_BROWSER_CLOSE_TIMEOUT):
+        return
+    try:
+        # SIGTERM lets Node close browsers and flush profiles when responsive.
+        proc.terminate()
+    except OSError:
+        return
+    if not done.wait(_DRIVER_KILL_GRACE):
+        _kill_driver(proc)
 
 
 # ── Env-config parsing (Phase 1: IP protection) ────────────────────
@@ -304,6 +387,10 @@ class WebBrowser:
 
     def _maybe_launch(self):
         """Start or restart the Playwright/browser handles when needed."""
+        if _dispatcher_dead(self._playwright):
+            # A hard Ctrl-C can kill the sync dispatcher. Recover before the
+            # next browser command after the user continues from feedback.
+            self.close(raise_on_interrupt=True)
         if self._playwright is None:
             self._launch()
             return
@@ -593,33 +680,15 @@ class WebBrowser:
         self._ensure_running()
         return self._page
 
-    def close(self):
-        """Close the browser and clean up resources."""
-        if self._persistent:
-            # Path 1 lifecycle: the persistent context is the single
-            # handle -- close it, then stop Playwright.  (Context
-            # close() is idempotent; BrowserContext has no is_closed().)
-            if self._ctx is not None:
-                try:
-                    self._ctx.close()
-                except Exception:
-                    pass
-        else:
-            for obj, cleanup in [
-                (self._page, lambda o: not o.is_closed() and o.close()),
-                (self._ctx, lambda o: o.close()),
-                (self._browser, lambda o: o.is_connected() and o.close()),
-            ]:
-                if obj:
-                    try:
-                        cleanup(obj)
-                    except Exception:
-                        pass
-        if self._playwright is not None:
-            try:
-                self._playwright.stop()
-            except Exception:
-                pass
+    def close(self, *, raise_on_interrupt=False):
+        """Close on the owning thread, with a bounded driver watchdog.
+
+        Context.close() also closes its pages. Closing each page separately
+        adds protocol round-trips and more opportunities to hang at exit.
+        """
+        playwright, browser, ctx = self._playwright, self._browser, self._ctx
+        proc = _driver_process(playwright)
+        # Detach up front: interrupted cleanup must never be retried by atexit.
         self._playwright = None
         self._browser = None
         self._page = None
@@ -630,6 +699,47 @@ class WebBrowser:
         self._active_proxy = None
         self._engine_major = None
         self._cfg = None
+
+        # A hard interrupt in a previous browser command can leave its
+        # protocol future behind. No command is in progress on this owner
+        # thread now, so cancel those waits before driving the loop again.
+        _cancel_pending_calls(playwright)
+        done = threading.Event()
+        if proc is not None:
+            threading.Thread(target=_shutdown_watchdog, args=(proc, done),
+                             name="browser-shutdown", daemon=True).start()
+        # SIGINT can escape Playwright's dispatcher greenlet, killing it.
+        # Calling another synchronous browser API then spins forever: it keeps
+        # switching to the dead fiber instead of processing the driver exit.
+        interrupted = _dispatcher_dead(playwright)
+        received_interrupt = False
+        if interrupted and proc is not None:
+            _kill_driver(proc)
+        try:
+            for obj, method in ((ctx, "close"), (browser, "close"),
+                                (playwright, "stop")):
+                if obj is None:
+                    continue
+                if method == "close" and (interrupted or (
+                        proc is not None and proc.returncode is not None)):
+                    continue
+                try:
+                    getattr(obj, method)()
+                except KeyboardInterrupt:
+                    # Ctrl-C during teardown means stop waiting, not a traceback
+                    # in an atexit callback. Kill the driver to release any
+                    # pending protocol wait before trying Playwright.stop().
+                    interrupted = received_interrupt = True
+                    _cancel_pending_calls(playwright)
+                    if proc is not None:
+                        _kill_driver(proc)
+                except Exception:
+                    # Disconnected/partially launched browsers are normal here.
+                    pass
+        finally:
+            done.set()
+        if received_interrupt and raise_on_interrupt:
+            raise KeyboardInterrupt
         return "Browser closed."
 
     # ── Building blocks ─────────────────────────────────────────────
@@ -1179,12 +1289,19 @@ def get_browser():
     return _browser_instance
 
 
-def close_browser():
-    """Close the singleton browser if it exists."""
+def close_browser(*, raise_on_interrupt=False):
+    """Close once; CLI can report cancellation, atexit stays silent."""
     global _browser_instance
-    if _browser_instance is not None:
-        _browser_instance.close()
-        _browser_instance = None
+    browser, _browser_instance = _browser_instance, None
+    if browser is not None:
+        try:
+            browser.close(raise_on_interrupt=raise_on_interrupt)
+        except KeyboardInterrupt:
+            if raise_on_interrupt:
+                raise
+        except Exception:
+            # This is also an atexit fallback; never emit an ignored exception.
+            pass
 
 
 atexit.register(close_browser)
