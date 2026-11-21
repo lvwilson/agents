@@ -5,8 +5,8 @@ Sub-agents run as **subprocesses** via ``python -m agents`` (the same
 entry point as the ``agent`` command).
 This gives each sub-agent a fully isolated context, proper tool support,
 and the same system prompt as the parent.  The sub-agent communicates
-results back via stdout (using the ``stdout`` tool), while its UI and
-streaming output go to /dev/tty.
+results back via stdout (using the ``stdout`` tool), while diagnostics
+are captured separately.
 
 Cost is controlled by passing a budget flag (``-b``) to the subprocess.
 The sub-agent inherits the parent's environment (API keys, model
@@ -23,6 +23,8 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass
+
+from .processes import stop_process_tree
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +118,7 @@ class AgentPool:
 
         Only stdout is read back.  Stderr is captured and discarded —
         the sub-agent is expected to handle its own errors.  UI and
-        streaming output go to ``/dev/tty`` as usual.
+        streaming output are captured without competing for terminal input.
 
         Args:
             name: Name of a registered sub-agent.
@@ -145,7 +147,7 @@ class AgentPool:
         # Spawn the sub-agent as a subprocess.
         # stdout is piped to read the result; stderr is captured and
         # discarded (the sub-agent handles its own errors).
-        # TTY output from the sub-agent goes directly to /dev/tty.
+        # The parent alone owns terminal signals and interactive feedback.
         cmd = [
             sys.executable, "-m", "agents",
             full_task,
@@ -183,25 +185,35 @@ class AgentPool:
             cmd += ["-e", _RANK_EFFORT[self.effort]]
 
         try:
-            result = subprocess.run(
+            with subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout,
                 cwd=os.getcwd(),
-            )
+                start_new_session=True,
+            ) as process:
+                try:
+                    stdout_output, _ = process.communicate(timeout=timeout)
+                except BaseException:
+                    # Never turn Ctrl-C into a tool result (which would execute
+                    # queued commands). Reap before Popen.__exit__ can wait.
+                    stop_process_tree(process)
+                    raise
+                returncode = process.returncode
         except subprocess.TimeoutExpired:
             return f"Sub-agent '{name}' timed out after {timeout} seconds."
         except Exception as e:
             return f"Sub-agent '{name}' failed to start: {e}"
 
-        stdout_output = result.stdout.strip()
+        stdout_output = stdout_output.strip()
         if stdout_output:
             return f"[Sub-agent '{name}' output]\n{stdout_output}"
         else:
             # No stdout output — the sub-agent may not have used the stdout tool
             return (
                 f"[Sub-agent '{name}' finished with no stdout output]\n"
-                f"Exit code: {result.returncode}\n"
+                f"Exit code: {returncode}\n"
                 f"(The sub-agent may not have used the stdout tool to return results.)"
             )

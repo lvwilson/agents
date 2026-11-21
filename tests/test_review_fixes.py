@@ -88,16 +88,16 @@ class TestAgentPoolCommandLine(unittest.TestCase):
 
     def test_cmd_includes_nogit(self):
         pool = AgentPool()
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.return_value = mock.Mock(stdout="done", returncode=0)
+        with mock.patch("agents.agent_pool.subprocess.Popen") as mock_run:
+            mock_run.return_value.__enter__.return_value.communicate.return_value = ("done", "")
             cmd = self._captured_cmd(pool, mock_run)
         self.assertIn("--nogit", cmd)
 
     def test_known_online_model_propagated(self):
         pool = AgentPool()
         pool.model = "kimi-k3"
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.return_value = mock.Mock(stdout="done", returncode=0)
+        with mock.patch("agents.agent_pool.subprocess.Popen") as mock_run:
+            mock_run.return_value.__enter__.return_value.communicate.return_value = ("done", "")
             cmd = self._captured_cmd(pool, mock_run)
         tail = self._args_after_nogit(cmd)
         self.assertEqual(tail, ["-m", "kimi-k3"])
@@ -107,15 +107,15 @@ class TestAgentPoolCommandLine(unittest.TestCase):
         # not via -m (which would lose custom host/port settings).
         pool = AgentPool()
         pool.model = "my-local-model-9000"
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.return_value = mock.Mock(stdout="done", returncode=0)
+        with mock.patch("agents.agent_pool.subprocess.Popen") as mock_run:
+            mock_run.return_value.__enter__.return_value.communicate.return_value = ("done", "")
             cmd = self._captured_cmd(pool, mock_run)
         self.assertEqual(self._args_after_nogit(cmd), [])
 
     def test_no_model_no_flag(self):
         pool = AgentPool()
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.return_value = mock.Mock(stdout="done", returncode=0)
+        with mock.patch("agents.agent_pool.subprocess.Popen") as mock_run:
+            mock_run.return_value.__enter__.return_value.communicate.return_value = ("done", "")
             cmd = self._captured_cmd(pool, mock_run)
         self.assertEqual(self._args_after_nogit(cmd), [])
 

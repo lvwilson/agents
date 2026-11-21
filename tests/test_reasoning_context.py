@@ -330,9 +330,8 @@ def test_subagent_inherits_effective_replay_setting(make_agent, enabled):
     pool = agent._agent_pool
     assert pool.preserve_reasoning is enabled
     pool.create("worker", "test role")
-    with mock.patch("agents.agent_pool.subprocess.run", return_value=NS(
-        stdout="result", returncode=0
-    )) as run:
+    with mock.patch("agents.agent_pool.subprocess.Popen") as run:
+        run.return_value.__enter__.return_value.communicate.return_value = ("result", "")
         assert "result" in pool.run("worker", "task")
     argv = run.call_args.args[0]
     assert ("--preserve-reasoning" in argv) is enabled

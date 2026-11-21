@@ -478,9 +478,8 @@ class TestAgentPoolEffortPropagation(unittest.TestCase):
         pool.create("helper", "You help.")
         pool.model = model
         pool.effort = effort
-        with mock.patch("subprocess.run") as run_proc:
-            run_proc.return_value = mock.Mock(
-                stdout="ok\n", returncode=0)
+        with mock.patch("agents.agent_pool.subprocess.Popen") as run_proc:
+            run_proc.return_value.__enter__.return_value.communicate.return_value = ("ok", "")
             pool.run("helper", "do a thing", budget=1.0, timeout=5)
         return run_proc.call_args.args[0]
 

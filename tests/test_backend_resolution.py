@@ -358,8 +358,8 @@ class TestDelegation(unittest.TestCase):
                 pool = AgentPool()
                 pool.model, pool.provider, pool.base_url = model, provider, url
                 pool.create("worker", "Test role")
-                with mock.patch("agents.agent_pool.subprocess.run") as run:
-                    run.return_value.stdout = "ok"
+                with mock.patch("agents.agent_pool.subprocess.Popen") as run:
+                    run.return_value.__enter__.return_value.communicate.return_value = ("ok", "")
                     pool.run("worker", "task")
                 cmd = run.call_args.args[0]
                 self.assertNotIn("-p", cmd)

@@ -364,7 +364,18 @@ The agent supports a three-tier interrupt system so you can pause, redirect, or 
 | **Second Ctrl+C** | Current work is stopped immediately and the agent prompts for feedback. |
 | **Third Ctrl+C** | The agent exits. |
 
-In feedback mode you can type new instructions to redirect the agent, or press Ctrl+C to exit. Partial LLM output from an interrupted stream is preserved in the conversation context so nothing is lost.
+A step includes generation and all tools queued in that response. The first
+Ctrl+C does not cancel browser work, shell commands, or sub-agents: they finish
+before feedback opens (their normal timeouts still apply). A second Ctrl+C
+stops the active work and skips the remaining queued tools. Sub-agents run
+without terminal input in isolated sessions, so only the parent handles
+terminal Ctrl+C; hard cancellation and timeout stop and reap the owned child,
+including separate-session descendants on Linux.
+
+In feedback mode you can type new instructions to redirect the agent, or press
+Ctrl+C to exit. Continuing resets the interrupt stages, so the next Ctrl+C is
+again a soft pause. Partial LLM output from an interrupted stream is preserved
+in the conversation context.
 
 Outside the running-step/feedback loop (including startup, session restoration,
 episode summaries, compression, auto-commit preparation, saving, and final

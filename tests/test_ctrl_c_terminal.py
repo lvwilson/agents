@@ -40,6 +40,21 @@ agent = _make_agent()
 agent.client.stream_handler = RichStreamHandler()
 calls = 0
 
+if mode.startswith("subagent"):
+    import subprocess
+    from agents.agent_pool import AgentPool
+    from agents.tools import functions
+    pool = AgentPool()
+    pool.create("worker", "test role")
+    functions.register_pool(pool)
+    real_popen = subprocess.Popen
+    def launch_worker(cmd, **kwargs):
+        assert cmd[:3] == [sys.executable, "-m", "agents"], cmd
+        return real_popen(
+            [sys.executable, "-u", str(directory / "worker.py"), str(directory)],
+            **kwargs)
+    subprocess.Popen = launch_worker
+
 if mode.startswith("browser"):
     from agents.tools import web_browser as web
     browser = web.get_browser()
@@ -70,6 +85,9 @@ def generate(system, context):
         while True:
             time.sleep(0.01)
     if calls > 1:
+        if mode.startswith("subagent"):
+            has_result = "SUBAGENT_RESULT" in str(context)
+            assert has_result is (mode != "subagent-hard"), context
         texts = [m["content"] for m in context if m["role"] == "user"]
         assert "terminal feedback" in str(texts), texts
         if mode in {"stream", "repeat"}:
@@ -81,6 +99,12 @@ def generate(system, context):
             assert len(partials) == (2 if mode == "repeat" else 1), partials
         print("FEEDBACK_ACCEPTED", flush=True)
         return "Command: end_session"
+    if mode.startswith("subagent"):
+        return (
+            "Command: run_agent worker 1 30\n"
+            + "`" * 5 + "\nDo the test task.\n" + "`" * 5 + "\n"
+            "Command: stdout SUBAGENT_QUEUE_FINISHED"
+        )
     if mode == "shell":
         # Keep the child alive after the first foreground-group SIGINT.
         # The second queued tool must NEVER run after the hard interrupt.
@@ -159,12 +183,13 @@ class Terminal:
 
     def close(self):
         # Shell tools own separate sessions, including on a failed test.
-        shell_pid = self.directory / "shell.pid"
-        if shell_pid.exists():
-            try:
-                os.killpg(int(shell_pid.read_text()), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        for filename in ("shell.pid", "subagent.pid"):
+            pidfile = self.directory / filename
+            if pidfile.exists():
+                try:
+                    os.killpg(int(pidfile.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         try:
             os.killpg(self.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -177,6 +202,23 @@ class Terminal:
 def terminal(tmp_path):
     script = tmp_path / "terminal_probe.py"
     script.write_text(textwrap.dedent(SCRIPT))
+    (tmp_path / "worker.py").write_text(textwrap.dedent(r"""
+        import os
+        from pathlib import Path
+        import signal
+        import sys
+        import time
+        directory = Path(sys.argv[1])
+        (directory / "subagent.pid").write_text(str(os.getpid()))
+        def interrupted(*args):
+            (directory / "child_interrupted").touch()
+            sys.exit(130)
+        signal.signal(signal.SIGINT, interrupted)
+        (directory / "child_ready").touch()
+        while not (directory / "release").exists():
+            time.sleep(0.01)
+        print("SUBAGENT_RESULT", flush=True)
+    """))
     children = []
 
     def start(mode, piped=False):
@@ -306,3 +348,33 @@ def test_browser_interrupt_resets_after_feedback(
         child.expect("FEEDBACK_ACCEPTED")
     child.expect("RUN_FINISHED")
     assert b"Traceback" not in child.output, child.output.decode(errors="replace")
+
+
+@pytest.mark.parametrize("piped", [False, True])
+@pytest.mark.parametrize("hard", [False, True])
+def test_subagent_obeys_parent_interrupt_stages(terminal, tmp_path, piped, hard):
+    child = terminal("subagent-hard" if hard else "subagent", piped)
+    deadline = time.monotonic() + 8
+    while not (tmp_path / "child_ready").exists():
+        assert time.monotonic() < deadline, "sub-agent did not start"
+        time.sleep(0.01)
+    child.send(b"\x03")
+    child.expect("will pause after current step")
+    if hard:
+        child.send(b"\x03")
+        child.expect("Stopping current work")
+    else:
+        time.sleep(0.15)
+        assert not (tmp_path / "child_interrupted").exists()
+        (tmp_path / "release").touch()
+        child.expect("SUBAGENT_QUEUE_FINISHED")
+    child.expect("Feedback:")
+    if hard:
+        assert b"SUBAGENT_QUEUE_FINISHED" not in child.output
+        pid = int((tmp_path / "subagent.pid").read_text())
+        assert not Path(f"/proc/{pid}").exists()
+    child.send(b"terminal feedback\n")
+    child.expect("FEEDBACK_ACCEPTED")
+    child.expect("RUN_FINISHED")
+    assert b"Traceback" not in child.output, child.output.decode(errors="replace")
+    assert b"CANCELLED" not in child.output

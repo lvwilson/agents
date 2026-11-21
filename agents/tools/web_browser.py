@@ -24,6 +24,8 @@ import urllib.parse
 
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 
+from ..processes import descendant_pids as _driver_descendants
+
 
 # One deadline for the whole shutdown, not one timeout per page/context.
 # Playwright's synchronous close()/stop() APIs have no timeout parameter.
@@ -92,20 +94,6 @@ def _configure_browser_loop(playwright):
             loop.default_exception_handler(context)
 
     loop.set_exception_handler(handle_exception)
-
-
-def _driver_descendants(pid):
-    """Linux fallback: snapshot only descendants of our driver, never peers."""
-    descendants = []
-    try:
-        with open(f"/proc/{pid}/task/{pid}/children") as handle:
-            children = [int(value) for value in handle.read().split()]
-        for child in children:
-            descendants.extend(_driver_descendants(child))
-            descendants.append(child)
-    except (OSError, ValueError):
-        pass
-    return descendants
 
 
 def _kill_driver(proc):
