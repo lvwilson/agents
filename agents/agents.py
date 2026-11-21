@@ -75,6 +75,7 @@ from .loop_detector import (
 from .ui import (
     print_command_status,
     confirm_unresolved_model,
+    confirm_dirty_repo,
     RichStreamHandler,
     print_banner,
     print_iteration_header,
@@ -2497,11 +2498,12 @@ def _main(argv=None):
     # .agent file; the notice keeps that state visible.
     report_home_config()
 
-    # Pre-flight: ensure git working tree is clean (unless --nogit)
+    # Pre-flight: require consent to include existing changes in auto-commit.
     if not args.nogit and is_git_repo():
         clean, msg = check_git_clean()
-        if not clean:
-            print_error(msg, None)
+        if not clean and not confirm_dirty_repo(msg):
+            print_error("Cancelled. Commit or stash your changes, or use "
+                        "--nogit to disable automatic commits.", None)
             sys.exit(1)
 
     # Resolve --port default: CLI flag > LOCAL_LLM_PORT env var > 8000

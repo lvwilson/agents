@@ -426,6 +426,43 @@ def print_interrupt_feedback():
     ))
 
 
+def confirm_dirty_repo(status: str) -> bool:
+    """Require explicit terminal consent to auto-commit pre-existing changes.
+
+    Never consume piped task input. Let Ctrl+C propagate to the CLI's normal
+    interruption handler rather than treating it as an ordinary rejection.
+    """
+    out = _get_tty()
+    print(
+        f"Warning: {status}\n"
+        "If you continue, the agent will commit ALL existing staged, unstaged, "
+        "and untracked changes together with its own changes at the end of "
+        "the session (ignored files are excluded).\n"
+        "The agent will commit this code as its own, using its model name "
+        "as the Git author, including changes you made before this session.\n"
+        "To keep your work separate, cancel and commit or stash it first. "
+        "Use --nogit to run without automatic commits.",
+        file=out, flush=True,
+    )
+    try:
+        tty_in = open("/dev/tty", "r")
+    except OSError:
+        if not sys.stdin.isatty():
+            print("No interactive terminal available; continuation cancelled.",
+                  file=out, flush=True)
+            return False
+        tty_in = sys.stdin
+    try:
+        print("Continue and let the agent commit this code as its own? [y/N] ",
+              end="", file=out, flush=True)
+        return tty_in.readline().strip().lower() in ("y", "yes")
+    except (EOFError, OSError):
+        return False
+    finally:
+        if tty_in is not sys.stdin:
+            tty_in.close()
+
+
 def confirm_unresolved_model(model: str, base_url: str) -> bool:
     """Warn before implicit local fallback; only an interactive yes consents.
 

@@ -396,7 +396,7 @@ latest persistent-profile changes.
 
 When the working directory is a Git repository, the harness provides two safety features:
 
-**Pre-flight clean check** — Before the agent starts, the harness runs `git status --porcelain` to verify the working tree is clean. If there are uncommitted changes, the agent is **not started** and a descriptive error is printed. This prevents the agent from running on top of uncommitted work.
+**Pre-flight check** — Before the agent starts, the harness checks for uncommitted changes. If the repository is not clean, it shows the changes and asks whether to continue (default **No**). Accepting keeps auto-commit enabled: the agent will commit **all existing staged, unstaged, and untracked changes together with its own changes**, using its **model name as Git author**, including code written before the session. Ignored files are excluded. To preserve separate authorship, cancel and commit or stash your work first. Confirmation is read from the controlling terminal, never from piped task text; without an interactive terminal, startup is cancelled.
 
 **Auto-commit** — When the agent finishes and there are uncommitted changes, the harness automatically asks the LLM for a commit message, stages all changes, and commits them. The agent itself is not made aware of this process — it simply sees a feedback prompt asking for a commit message.
 
