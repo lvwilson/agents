@@ -238,3 +238,77 @@ def test_real_shell_output_without_newline_keeps_status_separate():
         )
     assert result == ("hello\n", [])
     assert output.getvalue() == "hello\n  → run_console_command ✓\n"
+
+
+@pytest.mark.parametrize("success,mark", [(True, "✓"), (False, "✗")])
+def test_shell_spinner_animates_on_right_and_is_replaced(success, mark):
+    from rich.spinner import Spinner
+    from rich.table import Table
+
+    output = io.StringIO()
+    console = Console(file=output, force_terminal=True, color_system=None,
+                      theme=ui.agent_theme)
+    with mock.patch.object(ui, "_get_console", return_value=console):
+        ui.print_command_status("run_console_command")
+        live = ui._command_status_live
+        try:
+            assert live.auto_refresh
+            pending = live.get_renderable()
+            assert isinstance(pending, Table)
+            label = pending.columns[0]._cells[0]
+            spinner = pending.columns[1]._cells[0]
+            assert label.plain == "  → run_console_command "
+            assert isinstance(spinner, Spinner)
+            assert spinner.render(1).plain != spinner.render(1.16).plain
+            assert mark not in output.getvalue()
+        finally:
+            ui.print_command_status("run_console_command", success)
+        assert live.renderable.plain == f"  → run_console_command {mark}"
+        assert live._refresh_thread is None
+    assert mark in output.getvalue()
+    assert ui._command_status_live is None
+
+
+def test_shell_spinner_refreshes_without_command_output():
+    import threading
+
+    output = io.StringIO()
+    console = Console(file=output, force_terminal=True, color_system=None,
+                      theme=ui.agent_theme)
+    refreshed = threading.Event()
+    original_refresh = ui.Live.refresh
+
+    def refresh(live):
+        original_refresh(live)
+        if threading.current_thread() is not threading.main_thread():
+            refreshed.set()
+
+    with mock.patch.object(ui, "_get_console", return_value=console), \
+         mock.patch.object(ui.Live, "refresh", refresh):
+        ui.print_command_status("run_console_command")
+        try:
+            assert refreshed.wait(2), "Silent commands must still animate"
+        finally:
+            ui.print_command_status("run_console_command", True)
+
+
+def test_shell_interrupt_stops_spinner_and_shows_cross():
+    output = io.StringIO()
+    console = Console(file=output, force_terminal=True, color_system=None,
+                      theme=ui.agent_theme)
+    running = []
+
+    def interrupt(*args, **kwargs):
+        running.append(ui._command_status_live)
+        raise KeyboardInterrupt
+
+    with mock.patch.object(ui, "_get_console", return_value=console), \
+         mock.patch.object(functions, "run_console_command", side_effect=interrupt):
+        with pytest.raises(KeyboardInterrupt):
+            parser.process_content(
+                'Command: run_console_command "sleep 10"',
+                on_command_status=ui.print_command_status,
+            )
+    assert running[0]._refresh_thread is None
+    assert running[0].renderable.plain == "  → run_console_command ✗"
+    assert ui._command_status_live is None

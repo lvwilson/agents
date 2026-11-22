@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 from rich.console import Console
 from rich.live import Live
+from rich.spinner import Spinner
+from rich.table import Table
 from rich.text import Text
 from rich.panel import Panel
 from rich.rule import Rule
@@ -302,13 +304,20 @@ _command_output_ends_line = True
 
 
 def print_command_status(name, success=None):
-    """Keep one command line, adding its outcome when execution finishes."""
+    """Show a running shell spinner, replaced by the command outcome."""
     global _command_status_live, _command_output_ends_line
     line = Text(f"  → {name}", style="info")
     if success is None:
         _command_output_ends_line = True
+        is_shell = name.lower() == "run_console_command"
+        pending = line
+        if is_shell:
+            line.append(" ")
+            pending = Table.grid(padding=0)
+            pending.add_row(line, Spinner("dots", style="info"))
         _command_status_live = Live(
-            line, console=_get_console(), auto_refresh=False,
+            pending, console=_get_console(), auto_refresh=is_shell,
+            refresh_per_second=12,
             redirect_stdout=False, redirect_stderr=False,
         )
         _command_status_live.start(refresh=True)
