@@ -25,23 +25,17 @@ from ..llm_backend import (
 class GeminiBackend(LLMBackend):
     """Gemini backend with streaming, context caching, and retry logic."""
 
-    MODEL_PRICING: dict[str, dict[str, float]] = {
-        # Pricing per 1M tokens; newer models are loaded from the catalog.
-        "gemini-3-flash-preview": {
-            "input_token_cost": 0.50,
-            "output_token_cost": 3.00,
-            "cache_read_cost": 0.05,
-            "cache_storage_cost_per_hour": 1.00,  # $/1M tokens/hour
-        },
-    }
+    # Reviewed models and pricing are loaded from model_catalog.json.
+    MODEL_PRICING: dict[str, dict[str, float]] = {}
+    MODEL_DISPLAY_NAMES: dict[str, str] = {}
+    MODEL_CONTEXT_WINDOWS: dict[str, int] = {}
 
-    MODEL_DISPLAY_NAMES: dict[str, str] = {
-        "gemini-3-flash-preview":  "Gemini 3 Flash Preview",
-    }
-
-    MODEL_CONTEXT_WINDOWS: dict[str, int] = {
-        "gemini-3-flash-preview":             1_000_000,
-    }
+    # These reviewed Gemini 4 models support implicit caching only and need
+    # longer timeouts for hard prompts. Do not infer capabilities for unknown IDs.
+    IMPLICIT_CACHE_MODELS = frozenset({
+        "gemini-4-argon", "gemini-4-carbon",
+        "gemini-4-neon", "gemini-4-hydrogen",
+    })
 
     DEFAULT_CONTEXT_WINDOW: int = 1_000_000
 
@@ -66,8 +60,8 @@ class GeminiBackend(LLMBackend):
         self._genai = _genai
         self._types = _types
 
-        # Argon hard prompts may take several minutes (official migration guide).
-        http_options = {"timeout": 900_000} if model == "gemini-4-argon" else {}
+        # Gemini 4 hard prompts may take several minutes (migration guides).
+        http_options = {"timeout": 900_000} if model in self.IMPLICIT_CACHE_MODELS else {}
         api_key = os.getenv("GEMINI_API_KEY")
         if base_url:
             if not api_key:
@@ -181,7 +175,7 @@ class GeminiBackend(LLMBackend):
 
     @property
     def supports_explicit_caching(self) -> bool:
-        return self.model != "gemini-4-argon"
+        return self.model not in self.IMPLICIT_CACHE_MODELS
 
     def _create_cache(self, system_prompt: str, context: list[dict]) -> bool:
         """Create a server-side cache with the system prompt and context.

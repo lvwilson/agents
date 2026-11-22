@@ -1,5 +1,6 @@
 """Reviewed Gemini models: offline routing, wire options, and dated billing."""
 from datetime import datetime, timezone
+import json
 from types import SimpleNamespace
 from unittest import mock
 
@@ -11,6 +12,9 @@ from agents.backends import list_available_models
 from agents.backends.gemini_backend import GeminiBackend
 
 MODELS = {
+    "gemini-4-carbon": ("Gemini 4 Carbon", 2, 10, .1, None),
+    "gemini-4-neon": ("Gemini 4 Neon", 3, 15, .15, None),
+    "gemini-4-hydrogen": ("Gemini 4 Hydrogen", 1.5, 7.5, .075, None),
     "gemini-4-argon": ("Gemini 4 Argon", 2, 10, .1, None),
     "gemini-3.8-flash": ("Gemini 3.8 Flash", .75, 3.75, .075, .5),
     "gemini-3.6-flash": ("Gemini 3.6 Flash", .75, 3.75, .075, .5),
@@ -77,7 +81,7 @@ def test_request_options(model, effort, cached):
     cfg = options["config"].model_dump(exclude_none=True)
     assert options["model"] == model
     assert cfg["max_output_tokens"] == 65536
-    if model == "gemini-4-argon":
+    if model in GeminiBackend.IMPLICIT_CACHE_MODELS:
         assert "temperature" not in cfg
         assert "cached_content" not in cfg
         assert cfg["system_instruction"] == "system"
@@ -88,14 +92,18 @@ def test_request_options(model, effort, cached):
     if effort is None:
         assert "thinking_config" not in cfg  # Leave the server default alone.
     else:
-        supports_minimal = model not in {"gemini-4-argon", "gemini-3.8-flash"}
+        supports_minimal = model not in (
+            GeminiBackend.IMPLICIT_CACHE_MODELS | {"gemini-3.8-flash"})
         expected = "minimal" if effort == 0 and supports_minimal else (
             "low" if effort <= 1 else "medium" if effort == 2 else "high")
+        if effort >= 4 and model in {"gemini-4-neon", "gemini-4-hydrogen"}:
+            expected = "xhigh"
         assert cfg["thinking_config"]["thinking_level"].lower() == expected
 
 
-def test_argon_never_creates_explicit_cache():
-    b = make_backend("gemini-4-argon", cache_step=1)
+@pytest.mark.parametrize("model", sorted(GeminiBackend.IMPLICIT_CACHE_MODELS))
+def test_gemini4_never_creates_explicit_cache(model):
+    b = make_backend(model, cache_step=1)
     assert not b._create_cache("system", CONTEXT)
     b._client.models.generate_content_stream.return_value = []
     b._get_response("system", CONTEXT)
@@ -122,13 +130,13 @@ def test_flash_still_attempts_explicit_cache():
 ])
 def test_pricing_transitions(monkeypatch, day, argon, flash):
     set_date(monkeypatch, day)
-    for model, rates in [("gemini-4-argon", argon),
+    for model, rates in [("gemini-4-argon", argon), ("gemini-4-carbon", argon),
                          ("gemini-3.8-flash", flash), ("gemini-3.6-flash", flash)]:
         entry = next(r for r in list_available_models("gemini") if r["model"] == model)
         assert (entry["input_cost"], entry["output_cost"], entry["cache_read_cost"]) == rates
         b = make_backend(model)
         assert b.calculate_cost(1_000_000, 1_000_000, cache_read_tokens=1_000_000) == sum(rates)
-        if model != "gemini-4-argon":
+        if model not in GeminiBackend.IMPLICIT_CACHE_MODELS:
             assert b._calculate_storage_cost(1_000_000, 3600) == (
                 1 if day >= "2027-01-01" else .5)
 
@@ -164,7 +172,7 @@ def test_bad_pricing_schedules_rejected(schedule):
         }]})
 
 
-def test_no_carbon_or_non_text_models_added():
+def test_only_reviewed_text_models_registered():
     records = catalog.read_catalog(catalog.BUNDLED_CATALOG)
     assert {r["model"] for r in records if r["provider"] == "gemini"} == set(MODELS)
 
@@ -180,11 +188,15 @@ def test_old_model_and_unknown_model_request_unchanged():
         assert cfg.temperature == 1
 
 
-def test_argon_timeout_and_proxy():
+@pytest.mark.parametrize("model", sorted(GeminiBackend.IMPLICIT_CACHE_MODELS))
+@pytest.mark.parametrize("base_url", [None, "https://proxy.example"])
+def test_gemini4_timeout_and_proxy(model, base_url):
     with mock.patch("google.genai.Client") as client:
-        GeminiBackend(model="gemini-4-argon", base_url="https://proxy.example")
-    assert client.call_args.kwargs["http_options"] == {
-        "timeout": 900000, "base_url": "https://proxy.example"}
+        GeminiBackend(model=model, base_url=base_url)
+    expected = {"timeout": 900000}
+    if base_url:
+        expected["base_url"] = base_url
+    assert client.call_args.kwargs["http_options"] == expected
 
 
 @pytest.mark.parametrize("model", MODELS)
@@ -242,13 +254,14 @@ def test_schedule_requires_base_pricing():
 
 
 REMOVED_MODELS = (
+    "gemini-3-flash-preview",
     "gemini-3.1-pro-preview",
     "gemini-3.1-pro-preview-customtools",
     "gemini-3.1-flash-lite",
 )
 
 
-def test_gemini_31_models_not_registered():
+def test_obsolete_models_not_registered():
     from agents.agents import _build_online_models_catalog
 
     listed = {r["model"] for r in list_available_models("gemini")}
@@ -261,12 +274,12 @@ def test_gemini_31_models_not_registered():
         assert model not in GeminiBackend.MODEL_CONTEXT_WINDOWS
 
 
-def test_gemini_31_models_not_in_fallback_catalog():
+def test_obsolete_models_not_in_fallback_catalog():
     from agents.agents import _build_online_models_catalog
 
     with mock.patch("agents.backends.list_available_models", return_value=[]):
         hosted = _build_online_models_catalog()
-    assert hosted["gemini-4-argon"] == "gemini"
+    assert {m for m, p in hosted.items() if p == "gemini"} == set(MODELS)
     assert not set(REMOVED_MODELS) & hosted.keys()
 
 
@@ -280,3 +293,49 @@ def test_gemini_default_is_argon():
     assert backend.context_window_size == 1048576
     assert backend.MODEL_MAX_COMPLETION[backend.model] == 65536
     assert not backend.supports_explicit_caching
+
+
+@pytest.mark.parametrize("model", ["gemini-4-neon", "gemini-4-hydrogen"])
+def test_xhigh_survives_sdk_wire_serialization(model):
+    # Real SDK conversion, mocked transport: no inference or network request.
+    backend = GeminiBackend(model=model, reasoning_effort="max")
+    try:
+        with mock.patch.object(backend._client._api_client, "request_streamed",
+                               return_value=iter([])) as request:
+            backend._get_response("system", CONTEXT)
+        method, path, body, _ = request.call_args.args
+        assert method == "post"
+        assert model in path
+        # SDK releases differ in nested field casing; protobuf JSON accepts
+        # both spellings. Also exercise JSON encoding of forward-compatible enums.
+        config = json.loads(json.dumps(body))["generationConfig"]
+        thinking = config["thinkingConfig"]
+        assert thinking.get("thinkingLevel", thinking.get("thinking_level")).lower() == "xhigh"
+        assert config["maxOutputTokens"] == 65536
+        assert "temperature" not in config
+        assert "cachedContent" not in body
+    finally:
+        backend._client.close()
+
+
+def test_retired_builtin_can_still_be_explicitly_imported():
+    model = "gemini-3-flash-preview"
+    assert model not in {r["model"] for r in list_available_models("gemini")}
+    prices = dict(input_token_cost=.5, output_token_cost=3, cache_read_cost=.05)
+    catalog.apply_catalog([dict(provider="gemini", model=model, pricing=prices,
+                                display="User legacy model", context=1000000)])
+    entry = next(r for r in list_available_models("gemini") if r["model"] == model)
+    assert entry["display"] == "User legacy model"
+    assert make_backend(model).calculate_cost(1_000_000, 0) == .5
+
+
+@pytest.mark.parametrize("model,rates", [
+    ("gemini-4-neon", (3, 15, .15)),
+    ("gemini-4-hydrogen", (1.5, 7.5, .075)),
+])
+@pytest.mark.parametrize("day", ["2026-11-22", "2026-12-01", "2027-01-01"])
+def test_neon_hydrogen_pricing_has_no_announced_transition(monkeypatch, model, rates, day):
+    set_date(monkeypatch, day)
+    backend = make_backend(model)
+    assert backend.calculate_cost(
+        1_000_000, 1_000_000, cache_read_tokens=1_000_000) == sum(rates)

@@ -364,7 +364,7 @@ class TestGeminiNoUsageKeepsLastValues(unittest.TestCase):
     def test_missing_usage_metadata_keeps_last_tracking(self):
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}):
             with mock.patch("google.genai.Client") as client_cls:
-                backend = GeminiBackend(model="gemini-3-flash-preview")
+                backend = GeminiBackend(model="gemini-3.6-flash")
 
         ctx = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
         stream = client_cls.return_value.models.generate_content_stream

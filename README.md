@@ -483,47 +483,64 @@ Omitting `--effort` leaves the provider default; `--effort none` clamps to `low`
 for Sol but disables reasoning for Terra. Terra's cache-write rate assumes
 standard 30-minute retention, not the higher-priced 12-hour retention.
 
-**Bundled recent Gemini text models** (official metadata verified 2026-10-31):
+**Bundled current Gemini text models** (official metadata verified 2026-11-22):
 set `GEMINI_API_KEY`; no discovery step is required.
 
 ```bash
-agent -o -m gemini-4-argon --effort medium "Your task"
-agent -o -m gemini-3.8-flash --effort high "Your task"
+agent -o -m gemini-4-carbon --effort medium "Your task"
+agent -o -m gemini-4-neon --effort xhigh "Your task"
+agent -o -m gemini-4-hydrogen --effort high "Your task"
 agent-models list --provider gemini
 ```
 
 | Model ID | Input / cached input / output ($ per 1M tokens) | Thinking levels |
 | --- | --- | --- |
-| `gemini-4-argon` | $2 / $0.10 / $10 through 2026-11-30; $4 / $0.20 / $20 thereafter | low, medium, high |
+| `gemini-4-carbon` | $2 / $0.10 / $10 through 2026-11-30; $4 / $0.20 / $20 thereafter | low, medium, high |
+| `gemini-4-neon` | $3 / $0.15 / $15 | low, medium, high, xhigh |
+| `gemini-4-hydrogen` | $1.50 / $0.075 / $7.50 | low, medium, high, xhigh |
+| `gemini-4-argon` | Same as Carbon | low, medium, high |
 | `gemini-3.8-flash` | $0.75 / $0.075 / $3.75 through 2026-12-31; $1.50 / $0.15 / $7.50 thereafter | low, medium, high |
 | `gemini-3.6-flash` | Same as 3.8 Flash | minimal, low, medium, high |
 | `gemini-3.5-flash-lite` | $0.30 / $0.03 / $2.50 | minimal, low, medium, high |
 
-All four use a 1,048,576-token context and a 65,536-token streaming output cap
-(including thinking). Argon's context is shared between input, thinking, and
-output; its advertised 1M-token long decode requires continuation/background
-execution and is **not enabled** by this harness. Argon uses implicit caching
-only, omits sampling parameters, and has a 15-minute HTTP timeout. The other
-models retain explicit caching: Flash storage is $0.50/M tokens/hour through
-2026-12-31, then $1; Lite storage is $1/M tokens/hour.
+All seven use a 1,048,576-token context and a 65,536-token streaming output cap
+(including thinking). Gemini 4's context is shared between input, thinking, and
+output; advertised 1M-token long decode requires continuation/background
+execution and is **not enabled** by this harness. The four Gemini 4 models use
+implicit caching only, omit sampling parameters, and have a 15-minute HTTP
+timeout. The Flash/Lite models retain explicit caching: Flash storage is
+$0.50/M tokens/hour through 2026-12-31, then $1; Lite storage is $1/M tokens/hour.
 
 Omitting `--effort` preserves server defaults. `--effort none` clamps to `low`
-for Argon and 3.8 Flash; it means `minimal` (not fully disabled) for the listed
-older Flash/Lite models. `xhigh` and `max` clamp to `high`.
+for Gemini 4 and 3.8 Flash; it means `minimal` (not fully disabled) for the listed
+older Flash/Lite models. `max` clamps to `xhigh` on Neon/Hydrogen; `xhigh` and
+`max` clamp to `high` on the other models. Older `google-genai` SDKs may warn
+that `xhigh` is not a recognized enum while still forwarding it correctly;
+upgrade the Gemini extra's SDK for up-to-date enum definitions.
 Announced pricing transitions are selected using the UTC date when metadata is
 loaded (including backend construction). An explicit user-overlay `pricing`
 object replaces bundled pricing and its schedule.
-The built-in Gemini provider default is `gemini-4-argon`; saved model/endpoint
-settings are unchanged. Gemini 4 Carbon is not
-registered; audio, Live, image-generation, and managed-agent models are outside
-this text-backend update.
+The built-in Gemini provider default remains `gemini-4-argon`; saved model/endpoint
+settings are unchanged.
 
-Sources: [Argon](https://ai.google.dev/gemini-api/docs/models/gemini-4-argon),
-[3.8 Flash](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash),
-[3.6 Flash](https://ai.google.dev/gemini-api/docs/models/gemini-3.6-flash),
-[3.5 Flash-Lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite),
-[pricing](https://ai.google.dev/gemini-api/docs/pricing), and
-[Argon migration](https://ai.google.dev/gemini-api/docs/latest-model).
+The superseded `gemini-3-flash-preview` is no longer registered in the built-in
+or fallback lists; Google's recommended replacement is `gemini-3.6-flash`.
+Previously removed 3.1 models remain unregistered. Older models that Google
+still supports (Argon, 3.8/3.6 Flash, and 3.5 Flash-Lite) are retained; newer
+releases alone are not treated as deprecations. Explicit user catalog imports
+remain available for legacy IDs. Audio, Live, image-generation, and managed-agent
+models are outside this text-backend update.
+
+Sources: [Carbon](https://aistudio.google.com/docs/models/gemini-4-carbon),
+[Neon](https://aistudio.google.com/docs/models/gemini-4-neon),
+[Hydrogen](https://aistudio.google.com/docs/models/gemini-4-hydrogen),
+[Argon](https://aistudio.google.com/docs/models/gemini-4-argon),
+[3.8 Flash](https://aistudio.google.com/docs/models/gemini-3.8-flash),
+[3.6 Flash](https://aistudio.google.com/docs/models/gemini-3.6-flash),
+[3.5 Flash-Lite](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite),
+[pricing](https://aistudio.google.com/docs/pricing),
+[thinking](https://aistudio.google.com/docs/thinking), and
+[deprecations](https://aistudio.google.com/docs/deprecations).
 
 After updating an editable installation, reinstall with `pip install -e .` to
 register the `agent-model` and `agent-models` executables. Alternatively, use

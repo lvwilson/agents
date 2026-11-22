@@ -250,7 +250,7 @@ def gemini_chunks(signature=b"\x00\xff", finished=True):
 
 
 def test_gemini_ordered_signature_roundtrip_thought_ui_and_usage():
-    backend = bare(GeminiBackend, "gemini-3-flash-preview")
+    backend = bare(GeminiBackend, "gemini-3.6-flash")
     backend._client.models.generate_content_stream.return_value = iter(gemini_chunks())
     assert backend.generate_response("sys", []) == "answer tail"
     assert backend.stream_handler.get_buffered_text() == "answer tail"
@@ -274,7 +274,7 @@ def test_gemini_ordered_signature_roundtrip_thought_ui_and_usage():
 
 @pytest.mark.parametrize("changed", [{"format": "anthropic"}, {"model": "different"}])
 def test_gemini_replay_gated_by_format_and_model(changed):
-    backend = bare(GeminiBackend, "gemini-3-flash-preview")
+    backend = bare(GeminiBackend, "gemini-3.6-flash")
     native = {
         "format": "gemini", "model": backend.model,
         "data": [{"text": "secret", "thought": True, "thought_signature": "AP8="}],
@@ -287,7 +287,7 @@ def test_gemini_replay_gated_by_format_and_model(changed):
 
 
 def test_gemini_signature_only_part_preserves_position_and_bytes():
-    backend = bare(GeminiBackend, "gemini-3-flash-preview")
+    backend = bare(GeminiBackend, "gemini-3.6-flash")
     backend._client.models.generate_content_stream.return_value = iter([
         gemini_chunk([
             types.Part(text="reasoning", thought=True),
@@ -304,7 +304,7 @@ def test_gemini_signature_only_part_preserves_position_and_bytes():
 
 @pytest.mark.parametrize("signature,finished", [(None, True), (b"sig", False)])
 def test_gemini_requires_native_signature_and_completed_candidate(signature, finished):
-    backend = bare(GeminiBackend, "gemini-3-flash-preview")
+    backend = bare(GeminiBackend, "gemini-3.6-flash")
     backend.last_reasoning_context = {"stale": True}
     backend._client.models.generate_content_stream.return_value = iter(
         gemini_chunks(signature=signature, finished=finished)
@@ -314,7 +314,7 @@ def test_gemini_requires_native_signature_and_completed_candidate(signature, fin
 
 
 def test_gemini_retry_does_not_keep_partial_parts():
-    backend = bare(GeminiBackend, "gemini-3-flash-preview")
+    backend = bare(GeminiBackend, "gemini-3.6-flash")
     backend._client.models.generate_content_stream.side_effect = [
         failing_stream(gemini_chunks(signature=b"failed")),
         iter(gemini_chunks(signature=b"success")),
@@ -326,7 +326,7 @@ def test_gemini_retry_does_not_keep_partial_parts():
 
 
 def test_gemini_reasoning_only_turn_is_empty_not_command_output():
-    backend = bare(GeminiBackend, "gemini-3-flash-preview")
+    backend = bare(GeminiBackend, "gemini-3.6-flash")
     backend._client.models.generate_content_stream.return_value = iter([
         gemini_chunk([
             types.Part(text="Command: must_not_execute", thought=True,
@@ -340,7 +340,7 @@ def test_gemini_reasoning_only_turn_is_empty_not_command_output():
 
 
 def test_gemini_function_calls_use_candidate_parts_not_convenience_accessor():
-    backend = bare(GeminiBackend, "gemini-3-flash-preview")
+    backend = bare(GeminiBackend, "gemini-3.6-flash")
     backend.stream_handler.on_tool_call = mock.Mock()
     backend._client.models.generate_content_stream.return_value = iter([
         gemini_chunk([
@@ -353,7 +353,7 @@ def test_gemini_function_calls_use_candidate_parts_not_convenience_accessor():
 
 
 def test_gemini_cache_checks_content_and_signature_not_just_prefix_length():
-    backend = bare(GeminiBackend, "gemini-3-flash-preview")
+    backend = bare(GeminiBackend, "gemini-3.6-flash")
     native = {
         "format": "gemini", "model": backend.model,
         "data": [{"text": "answer", "thought_signature": "AP8="}],
@@ -399,7 +399,7 @@ def test_anthropic_replay_does_not_promote_unsigned_or_plain_reasoning():
 
 
 def test_gemini_does_not_mix_alternate_candidate_signatures_or_thoughts():
-    backend = bare(GeminiBackend, "gemini-3-flash-preview")
+    backend = bare(GeminiBackend, "gemini-3.6-flash")
     chunk = gemini_chunk([
         types.Part(text="answer", thought_signature=b"first"),
     ], finish="STOP")
@@ -431,7 +431,7 @@ def test_openai_plain_success_after_native_success_clears_metadata():
 
 
 def test_gemini_cache_fallback_does_not_publish_failed_stream_signatures():
-    backend = bare(GeminiBackend, "gemini-3-flash-preview")
+    backend = bare(GeminiBackend, "gemini-3.6-flash")
     backend.is_local = False
     backend._cache_name = "cached/old"
     backend._is_cache_valid = mock.Mock(return_value=True)

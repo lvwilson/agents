@@ -24,7 +24,7 @@ CASES = [
     (OpenAICompatBackend, "test"),
     (CerebrasBackend, "qwen-3-235b-a22b-instruct-2507"),
     (KimiBackend, "kimi-k3"),
-    (GeminiBackend, "gemini-3-flash-preview"),
+    (GeminiBackend, "gemini-3.6-flash"),
 ]
 
 
@@ -194,7 +194,7 @@ def test_compat_stream_reports_internal_and_reasoning_only_calls(text):
 
 @pytest.mark.parametrize("cls,model", [
     (OpenAIBackend, "gpt-5.2"),
-    (GeminiBackend, "gemini-3-flash-preview"),
+    (GeminiBackend, "gemini-3.6-flash"),
     (AnthropicBackend, "claude-sonnet-4-6"),
 ])
 def test_provider_streams_finalize_usage_before_callback(cls, model):
@@ -232,7 +232,7 @@ def test_provider_streams_finalize_usage_before_callback(cls, model):
     assert events[0]["reasoning_tokens"] == 7
     assert events[0]["cost"] == obj.cost
 def cached_gemini():
-    obj = backend(GeminiBackend, "gemini-3-flash-preview")
+    obj = backend(GeminiBackend, "gemini-3.6-flash")
     obj.is_local = False
     obj.cache_step = 1
     obj._cache_name = None
