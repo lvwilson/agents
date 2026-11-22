@@ -304,23 +304,24 @@ _command_output_ends_line = True
 
 
 def print_command_status(name, success=None):
-    """Show a running shell spinner, replaced by the command outcome."""
+    """Show a running command spinner, replaced by the command outcome."""
     global _command_status_live, _command_output_ends_line
     line = Text(f"  → {name}", style="info")
     if success is None:
         _command_output_ends_line = True
-        is_shell = name.lower() == "run_console_command"
-        pending = line
-        if is_shell:
-            line.append(" ")
-            pending = Table.grid(padding=0)
-            pending.add_row(line, Spinner("dots", style="info"))
+        line.append(" ")
+        pending = Table.grid(padding=0)
+        pending.add_row(line, Spinner("dots", style="info"))
         _command_status_live = Live(
-            pending, console=_get_console(), auto_refresh=is_shell,
+            pending, console=_get_console(), auto_refresh=True,
             refresh_per_second=12,
             redirect_stdout=False, redirect_stderr=False,
         )
-        _command_status_live.start(refresh=True)
+        _command_status_live.start()
+        # Refresh explicitly: Live.start(refresh=True) skips nested displays.
+        # Finish rendering and flushing before the dispatcher runs the command.
+        _command_status_live.refresh()
+        _command_status_live.console.file.flush()
         return
 
     line.append(" ✓" if success else " ✗",

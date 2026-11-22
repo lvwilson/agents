@@ -241,7 +241,11 @@ def test_real_shell_output_without_newline_keeps_status_separate():
 
 
 @pytest.mark.parametrize("success,mark", [(True, "✓"), (False, "✗")])
-def test_shell_spinner_animates_on_right_and_is_replaced(success, mark):
+@pytest.mark.parametrize("name", [
+    "run_console_command", "read_file", "web_search", "deep_read", "mcp_call",
+    "view_image", "create_image", "unknown",
+])
+def test_command_spinner_animates_on_right_and_is_replaced(name, success, mark):
     from rich.spinner import Spinner
     from rich.table import Table
 
@@ -249,7 +253,7 @@ def test_shell_spinner_animates_on_right_and_is_replaced(success, mark):
     console = Console(file=output, force_terminal=True, color_system=None,
                       theme=ui.agent_theme)
     with mock.patch.object(ui, "_get_console", return_value=console):
-        ui.print_command_status("run_console_command")
+        ui.print_command_status(name)
         live = ui._command_status_live
         try:
             assert live.auto_refresh
@@ -257,19 +261,20 @@ def test_shell_spinner_animates_on_right_and_is_replaced(success, mark):
             assert isinstance(pending, Table)
             label = pending.columns[0]._cells[0]
             spinner = pending.columns[1]._cells[0]
-            assert label.plain == "  → run_console_command "
+            assert label.plain == f"  → {name} "
             assert isinstance(spinner, Spinner)
             assert spinner.render(1).plain != spinner.render(1.16).plain
             assert mark not in output.getvalue()
         finally:
-            ui.print_command_status("run_console_command", success)
-        assert live.renderable.plain == f"  → run_console_command {mark}"
+            ui.print_command_status(name, success)
+        assert live.renderable.plain == f"  → {name} {mark}"
         assert live._refresh_thread is None
     assert mark in output.getvalue()
     assert ui._command_status_live is None
 
 
-def test_shell_spinner_refreshes_without_command_output():
+@pytest.mark.parametrize("name", ["run_console_command", "read_file", "web_search"])
+def test_command_spinner_refreshes_without_command_output(name):
     import threading
 
     output = io.StringIO()
@@ -285,14 +290,15 @@ def test_shell_spinner_refreshes_without_command_output():
 
     with mock.patch.object(ui, "_get_console", return_value=console), \
          mock.patch.object(ui.Live, "refresh", refresh):
-        ui.print_command_status("run_console_command")
+        ui.print_command_status(name)
         try:
             assert refreshed.wait(2), "Silent commands must still animate"
         finally:
-            ui.print_command_status("run_console_command", True)
+            ui.print_command_status(name, True)
 
 
-def test_shell_interrupt_stops_spinner_and_shows_cross():
+@pytest.mark.parametrize("name", ["run_console_command", "read_file", "web_search"])
+def test_command_interrupt_stops_spinner_and_shows_cross(name):
     output = io.StringIO()
     console = Console(file=output, force_terminal=True, color_system=None,
                       theme=ui.agent_theme)
@@ -303,12 +309,50 @@ def test_shell_interrupt_stops_spinner_and_shows_cross():
         raise KeyboardInterrupt
 
     with mock.patch.object(ui, "_get_console", return_value=console), \
-         mock.patch.object(functions, "run_console_command", side_effect=interrupt):
+         mock.patch.object(functions, name, side_effect=interrupt):
         with pytest.raises(KeyboardInterrupt):
             parser.process_content(
-                'Command: run_console_command "sleep 10"',
+                f'Command: {name} "argument"',
                 on_command_status=ui.print_command_status,
             )
     assert running[0]._refresh_thread is None
-    assert running[0].renderable.plain == "  → run_console_command ✗"
+    assert running[0].renderable.plain == f"  → {name} ✗"
+    assert ui._command_status_live is None
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_queued_command_feedback_is_rendered_and_flushed_before_execution(nested):
+    class BufferedOutput(io.StringIO):
+        flushed = ""
+
+        def flush(self):
+            self.flushed = self.getvalue()
+            super().flush()
+
+    output = BufferedOutput()
+    console = Console(file=output, force_terminal=True, color_system=None,
+                      theme=ui.agent_theme)
+    names = ["read_file", "web_search", "run_console_command", "mcp_call"]
+    executed = []
+
+    def run(command, blocked_commands):
+        # Check at dispatch, not after completion or a background refresh.
+        assert f"  → {command.command} " in output.flushed
+        executed.append(command.command)
+        return "ok\n", [], True
+
+    parent = ui.Live("Waiting", console=console, auto_refresh=False)
+    with mock.patch.object(ui, "_get_console", return_value=console), \
+         mock.patch.object(parser, "_process_command", side_effect=run):
+        if nested:
+            parent.start(refresh=True)
+        try:
+            parser.process_content(
+                "\n".join(f"Command: {name}" for name in names),
+                on_command_status=ui.print_command_status,
+            )
+        finally:
+            if nested:
+                parent.stop()
+    assert executed == names
     assert ui._command_status_live is None

@@ -30,8 +30,10 @@ The tooling layer knows nothing about Claude, conversation history, or budgets.
 
 The harness displays one compact line per command: `→ command_name ✓` on
 success or `→ command_name ✗` on failure. In an interactive terminal, the arrow
-and command name appear immediately, then a green tick or red cross is added
-when execution finishes. Streamed shell output stays above the status line.
+and command name appear with a spinner on the right, rendered and flushed
+before execution begins. Every command uses this same feedback; the spinner is
+replaced by a green tick or red cross when execution finishes. Streamed shell
+output stays above the status line.
 Non-interactive logs retain only the completed line. Queued commands are
 reported individually, in execution order. This feedback comes
 from the harness, not from model-written status text, and goes to `/dev/tty`
