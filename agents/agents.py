@@ -96,6 +96,7 @@ from .ui import (
     print_sigterm,
     print_clipped,
     safe_console_print,
+    print_warning,
 )
 
 # ── Global state ─────────────────────────────────────────────────────
@@ -2192,7 +2193,7 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
                 safe_console_print(
                     "  Note: -p is ignored when resuming — this saved "
                     "session is not in planning mode.",
-                    style="muted",
+                    style="warning",
                 )
         agent._start_stats(resume=restore)
         if not (restore and restore_sid):
@@ -2271,18 +2272,17 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
                         files=changed_files,
                     )
                     if result.message:
-                        safe_console_print(
-                            f"  ⚡  Auto-committed: [green]{result.message}[/] "
-                            f"[dim]by {result.model} <{result.email}>[/]", style="info")
+                        print_warning(
+                            f"  ⚡  Auto-committed: {result.message} "
+                            f"by {result.model} <{result.email}>")
                         for changed in result.files:
-                            safe_console_print(f"      {changed}", style="dim")
+                            print_warning(f"      {changed}")
                 except (KeyboardInterrupt, InterruptedResponse):
                     raise
                 except Exception as exc:
-                    safe_console_print(f"  ⚠  Auto-commit failed: {exc}", style="warning")
-                    safe_console_print(
+                    print_warning(f"  ⚠  Auto-commit failed: {exc}")
+                    print_warning(
                         "  ⚠  Uncommitted changes remain in the working tree.",
-                        style="warning",
                     )
 
         agent._stats_update(

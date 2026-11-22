@@ -24,7 +24,7 @@ from ..agents import (
 from ..commit_review import COMMIT_SYSTEM_PROMPT, request_commit_message
 from ..backends import create_backend
 from ..config import load_agent_config
-from ..ui import confirm_unresolved_model
+from ..ui import confirm_unresolved_model, print_warning
 from ..git_utils import (
     is_git_repo,
     get_all_changed_files,
@@ -135,12 +135,12 @@ def main():
             set(get_tracked_modified_files(".")) | pre_staged
         )
         if not files:
-            print("No tracked files with changes to commit.")
+            print_warning("No tracked files with changes to commit.", file=sys.stdout)
             sys.exit(0)
     elif args.all:
         files = get_all_changed_files(".")
         if not files:
-            print("No files to commit.")
+            print_warning("No files to commit.", file=sys.stdout)
             sys.exit(0)
     else:
         if not args.files:
@@ -168,7 +168,7 @@ def main():
             files=files,
         )
     except Exception as exc:
-        print(
+        print_warning(
             f"Commit failed: {exc}\n"
             "No commit was created; changes remain staged.",
             file=sys.stderr,
@@ -176,12 +176,12 @@ def main():
         sys.exit(1)
 
     if not result.message:
-        print("No staged changes to commit.")
+        print_warning("No staged changes to commit.", file=sys.stdout)
         return
-    print(f"Committed {len(result.files)} file(s) as {result.model} <{result.email}>:")
+    print_warning(f"Committed {len(result.files)} file(s) as {result.model} <{result.email}>:", file=sys.stdout)
     for f in result.files:
-        print(f"  {f}")
-    print(f'  "{result.message}"')
+        print_warning(f"  {f}", file=sys.stdout)
+    print_warning(f'  "{result.message}"', file=sys.stdout)
 
 
 if __name__ == "__main__":

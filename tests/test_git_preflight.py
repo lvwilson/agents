@@ -165,8 +165,14 @@ def test_finalization_commits_existing_changes_as_model(tmp_path, monkeypatch):
     agent._request_episode_summary.return_value = None
     agent.request_commit_message.return_value = "Adopt existing changes"
     with mock.patch.object(module, "Agent", return_value=agent), \
-            mock.patch.object(module, "safe_console_print"):
+            mock.patch.object(module, "safe_console_print"), \
+            mock.patch.object(module, "print_warning") as warning:
         module.run_agent("fake.yaml", "task", 2, save=False)
+
+    notices = [call.args[0] for call in warning.call_args_list]
+    assert any("Auto-committed: Adopt existing changes" in text for text in notices)
+    for name in ("staged.txt", "unstaged.txt", "untracked.txt"):
+        assert f"      {name}" in notices
 
     assert git("status", "--porcelain") == ""
     assert git("log", "-1", "--format=%an") == "test-agent-model"

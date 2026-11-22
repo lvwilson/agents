@@ -26,6 +26,13 @@ The boundary between the reasoning and tooling layers is three functions:
 
 The tooling layer knows nothing about Claude, conversation history, or budgets.
 
+### Attention-required feedback
+
+Git feedback (including auto-commit results and file lists), confirmation
+warnings, and prompts requiring user attention use yellow warning styling.
+Actual errors retain red error styling. Redirected output remains plain text,
+and standalone `agent-commit` keeps its existing stdout/stderr destinations.
+
 ### Command execution feedback
 
 The harness displays one compact line per command: `→ command_name ✓` on

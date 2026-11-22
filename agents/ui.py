@@ -78,6 +78,22 @@ def safe_console_print(text, style="default", end="\n"):
         print(text, file=_get_tty())
 
 
+def print_warning(message, *, end="\n", file=None):
+    """Print literal attention-required feedback in yellow, then flush.
+
+    Explicit streams let standalone CLIs retain their stdout/stderr contract.
+    A fresh console follows the current terminal, including during startup.
+    """
+    out = _get_tty() if file is None else file
+    try:
+        Console(file=out, theme=agent_theme).print(
+            Text(str(message), style="warning"), end=end, soft_wrap=True,
+        )
+    except Exception:
+        print(message, file=out, end=end)
+    out.flush()
+
+
 # ── Formatting helpers ───────────────────────────────────────────────
 
 def build_budget_bar(spent, budget, width=20):
@@ -442,8 +458,7 @@ def confirm_dirty_repo(status: str) -> bool:
     Never consume piped task input. Let Ctrl+C propagate to the CLI's normal
     interruption handler rather than treating it as an ordinary rejection.
     """
-    out = _get_tty()
-    print(
+    print_warning(
         f"Warning: {status}\n"
         "If you continue, the agent will commit ALL existing staged, unstaged, "
         "and untracked changes together with its own changes at the end of "
@@ -452,19 +467,17 @@ def confirm_dirty_repo(status: str) -> bool:
         "as the Git author, including changes you made before this session.\n"
         "To keep your work separate, cancel and commit or stash it first. "
         "Use --nogit to run without automatic commits.",
-        file=out, flush=True,
     )
     try:
         tty_in = open("/dev/tty", "r")
     except OSError:
         if not sys.stdin.isatty():
-            print("No interactive terminal available; continuation cancelled.",
-                  file=out, flush=True)
+            print_warning("No interactive terminal available; continuation cancelled.")
             return False
         tty_in = sys.stdin
     try:
-        print("Continue and let the agent commit this code as its own? [y/N] ",
-              end="", file=out, flush=True)
+        print_warning("Continue and let the agent commit this code as its own? [y/N] ",
+                      end="")
         return tty_in.readline().strip().lower() in ("y", "yes")
     except (EOFError, OSError):
         return False
@@ -479,25 +492,22 @@ def confirm_unresolved_model(model: str, base_url: str) -> bool:
     Use the controlling terminal so piped task text cannot answer the prompt.
     If no terminal is available, fail closed without consuming redirected stdin.
     """
-    out = _get_tty()
-    print(
+    print_warning(
         f"Warning: model {model!r} was not found in the model catalog; "
         f"automatic resolution was unsuccessful.\n"
         f"The fallback would send this name to the local server at {base_url!r}.\n"
         "The server may ignore the requested name; the harness cannot verify "
         "that it is actually running this model.",
-        file=out, flush=True,
     )
     try:
         tty_in = open("/dev/tty", "r")
     except OSError:
         if not sys.stdin.isatty():
-            print("No interactive terminal available; local fallback cancelled.",
-                  file=out, flush=True)
+            print_warning("No interactive terminal available; local fallback cancelled.")
             return False
         tty_in = sys.stdin
     try:
-        print("Continue with local fallback? [y/N] ", end="", file=out, flush=True)
+        print_warning("Continue with local fallback? [y/N] ", end="")
         return tty_in.readline().strip().lower() in ("y", "yes")
     except (KeyboardInterrupt, EOFError, OSError):
         return False
@@ -518,7 +528,7 @@ def get_user_feedback() -> str | None:
         tty_in = sys.stdin
 
     try:
-        safe_console_print("[bright_yellow]Feedback:[/] ", end="")
+        print_warning("Feedback: ", end="")
         _get_tty().flush()
         line = tty_in.readline()
         if not line:
@@ -663,7 +673,8 @@ def prompt_plan_approval() -> PlanDecision | None:
         "Press [error]Ctrl+C[/] to end the session (the plan is saved; "
         "resume with -r).",
         title="[bold bright_yellow]⏸  PLANNING MODE — Awaiting your approval[/]",
-        border_style="bright_yellow",
+        border_style="warning",
+        style="warning",
         padding=(0, 1),
     ))
     try:
@@ -674,7 +685,7 @@ def prompt_plan_approval() -> PlanDecision | None:
     original_handler = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
-        safe_console_print("  Plan approval 👉 ", end="")
+        print_warning("  Plan approval 👉 ", end="")
         _get_tty().flush()
         line = tty_in.readline()
         if not line:
