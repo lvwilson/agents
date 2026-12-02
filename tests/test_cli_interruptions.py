@@ -199,7 +199,11 @@ def test_main_handles_preconstruction_interruptions(kind, stage):
             mock.patch.object(module.sys, "stdin") as stdin, \
             mock.patch.object(module, "print_interrupted"):
         stdin.isatty.return_value = True
-        assert module.main(["task", "--nogit", "--restore"]) == 130
+        args = ["task", "--nogit", "--restore"]
+        if stage == "Agent":
+            # Reach construction without depending on real saved sessions.
+            args += ["--session", "sid"]
+        assert module.main(args) == 130
 
 
 @pytest.mark.parametrize("error", [None, KeyboardInterrupt(), RuntimeError("failure")])

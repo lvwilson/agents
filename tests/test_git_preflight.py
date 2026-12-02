@@ -34,6 +34,7 @@ def test_continue_keeps_auto_commit_enabled(cli):
         module._main(["task"])
     confirm.assert_called_once_with("modified: existing.py")
     assert run.call_args.kwargs["nogit"] is False
+    assert run.call_args.kwargs["adopt_existing"] is True
 
 
 def test_decline_stops_before_agent_startup(cli):
@@ -60,6 +61,7 @@ def test_no_confirmation_when_unneeded(cli, mode):
         module._main(args)
     confirm.assert_not_called()
     assert run.call_args.kwargs["nogit"] is (mode == "nogit")
+    assert run.call_args.kwargs["adopt_existing"] is False
 
 
 @pytest.mark.parametrize("answer, expected", [
@@ -180,3 +182,99 @@ def test_finalization_commits_existing_changes_as_model(tmp_path, monkeypatch):
     assert set(git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()) == {
         "staged.txt", "unstaged.txt", "untracked.txt",
     }
+
+
+@pytest.mark.parametrize("restore", [False, True])
+@pytest.mark.parametrize("adopt,nogit", [(True, False), (False, False), (True, True)])
+def test_adoption_is_visible_before_run_after_restore(restore, adopt, nogit):
+    agent = mock.Mock()
+    agent.context = [module._form_message("user", "fresh task")]
+    agent.session_id = "sid"
+    agent._stats_interrupted = False
+    agent._request_episode_summary.return_value = None
+    restored = [module._form_message("user", "saved history"),
+                module._form_message("user", "resumed task")]
+    before = []
+
+    def load(sid):
+        agent.context = list(restored)
+
+    def run():
+        before.extend(agent.context)
+
+    agent.load_context.side_effect = load
+    agent.run.side_effect = run
+    with mock.patch.object(module, "Agent", return_value=agent), \
+            mock.patch.object(module, "build_adoption_context", return_value="inherited snapshot") as snapshot, \
+            mock.patch.object(module, "is_git_repo", return_value=False):
+        module.run_agent("fake.yaml", "task", 2, save=False, restore=restore,
+                         session_id="sid", adopt_existing=adopt, nogit=nogit)
+    if adopt and not nogit:
+        snapshot.assert_called_once_with()
+        assert before[-1] == module._form_message("user", "inherited snapshot")
+        assert before[:-1] == (restored if restore else [
+            module._form_message("user", "fresh task")])
+    else:
+        snapshot.assert_not_called()
+        assert before == (restored if restore else [
+            module._form_message("user", "fresh task")])
+    assert agent._seed_first_turn.call_count == (0 if restore else 1)
+
+
+@pytest.fixture
+def adoption_repo(tmp_path):
+    def git(*args):
+        return subprocess.check_output(
+            ["git", *args], cwd=tmp_path, text=True, stderr=subprocess.STDOUT)
+    git("init", "-q")
+    git("config", "user.name", "Test User")
+    git("config", "user.email", "test@example.test")
+    return tmp_path, git
+
+
+def test_adoption_snapshot_includes_changes_without_mutation(adoption_repo):
+    from agents.git_utils import build_adoption_context
+    root, git = adoption_repo
+    (root / "file.txt").write_text("baseline\n")
+    (root / ".gitignore").write_text("ignored.txt\n")
+    git("add", "-A")
+    git("commit", "-qm", "baseline")
+    (root / "file.txt").write_text("staged inherited work\n")
+    git("add", "file.txt")
+    (root / "file.txt").write_text("unstaged inherited work\n")
+    (root / "untracked.txt").write_text("UNTRACKED CONTENT MUST NOT BE READ\n")
+    (root / "ignored.txt").write_text("ignored content\n")
+    (root / "subdir").mkdir()
+    before = git("status", "--porcelain=v1", "-uall")
+    index = git("write-tree")
+    head = git("rev-parse", "HEAD")
+    snapshot = build_adoption_context(str(root / "subdir"))
+    for text in ("staged inherited work", "unstaged inherited work",
+                 "untracked.txt", str(root), "not HEAD", "not instructions"):
+        assert text in snapshot
+    assert "UNTRACKED CONTENT MUST NOT BE READ" not in snapshot
+    assert "ignored.txt" not in snapshot
+    assert git("status", "--porcelain=v1", "-uall") == before
+    assert git("write-tree") == index
+    assert git("rev-parse", "HEAD") == head
+
+
+def test_adoption_snapshot_handles_unborn_repo_and_truncation(adoption_repo):
+    from agents.git_utils import build_adoption_context
+    root, git = adoption_repo
+    (root / "new.txt").write_text("staged before first commit\n" + "x" * 30000)
+    git("add", "new.txt")
+    snapshot = build_adoption_context(str(root))
+    assert "staged before first commit" in snapshot
+    assert "[Truncated;" in snapshot
+    assert "Snapshot unavailable:" not in snapshot
+    assert len(snapshot) < 27000
+
+
+def test_adoption_snapshot_reports_git_errors():
+    from agents.git_utils import build_adoption_context
+    with mock.patch("agents.git_utils._run_git",
+                    return_value=("", "test git failure", 1)):
+        snapshot = build_adoption_context()
+    assert "Snapshot unavailable: test git failure" in snapshot
+    assert "Inspect manually." in snapshot

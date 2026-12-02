@@ -44,6 +44,7 @@ from .git_utils import (
     check_git_clean,
     review_and_commit,
     get_all_changed_files,
+    build_adoption_context,
 )
 from .commit_review import (
     _extract_commit_message,  # Backwards-compatible import for callers.
@@ -2124,7 +2125,7 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
               session_id=None, local_model=None, local_port=8000,
               local_host="localhost", nogit=False, model=None, provider=None,
               planning_mode=False, effort=None, cli_local=False, base_url=None,
-              preserve_reasoning=None, cli_online=False):
+              preserve_reasoning=None, cli_online=False, adopt_existing=False):
     """Create and run an agent, optionally restoring a previous session.
 
     Args:
@@ -2140,6 +2141,8 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
         local_port: Port for local API server
         local_host: Hostname for local API server (default "localhost")
         nogit: If True, skip git status check and auto-commit
+        adopt_existing: Explicit CLI consent to adopt existing changes.
+               Adds a fresh Git snapshot after any session restoration.
         model: Explicit model name.  Online models are auto-detected
                (no -o needed).  Unknown names require confirmation before local fallback.
         provider: Explicit provider name (e.g. ``"cerebras"``).  Highest
@@ -2200,6 +2203,9 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
                     "session is not in planning mode.",
                     style="warning",
                 )
+        if adopt_existing and not nogit:
+            agent.context.append(_form_message(
+                "user", build_adoption_context()))
         agent._start_stats(resume=restore)
         if not (restore and restore_sid):
             # Seed new sessions with a real first turn: explore directory.
@@ -2444,12 +2450,15 @@ def _main(argv=None):
     report_home_config()
 
     # Pre-flight: require consent to include existing changes in auto-commit.
+    adopt_existing = False
     if not args.nogit and is_git_repo():
         clean, msg = check_git_clean()
-        if not clean and not confirm_dirty_repo(msg):
-            print_error("Cancelled. Commit or stash your changes, or use "
-                        "--nogit to disable automatic commits.", None)
-            sys.exit(1)
+        if not clean:
+            if not confirm_dirty_repo(msg):
+                print_error("Cancelled. Commit or stash your changes, or use "
+                            "--nogit to disable automatic commits.", None)
+                sys.exit(1)
+            adopt_existing = True
 
     # Resolve --port default: CLI flag > LOCAL_LLM_PORT env var > 8000
     if args.port is None:
@@ -2516,7 +2525,8 @@ def _main(argv=None):
             model=model_arg, provider=args.provider,
             planning_mode=args.plan, effort=effort_arg,
             cli_local=args.local, cli_online=args.online, base_url=args.base_url,
-            preserve_reasoning=args.preserve_reasoning)
+            preserve_reasoning=args.preserve_reasoning,
+            adopt_existing=adopt_existing)
     except ValueError as e:
         # Resolver model validation (e.g. --local with no model anywhere):
         # a clean CLI error, not a traceback.
