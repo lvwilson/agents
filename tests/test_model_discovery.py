@@ -1,4 +1,4 @@
-"""Offline discovery, safe catalog updates, and GPT-6.1 integration."""
+"""Offline discovery, safe catalog updates, and GPT-6 integration."""
 import io
 import json
 import os
@@ -37,16 +37,20 @@ def make_backend(model="gpt-6.1-sol", **kwargs):
 
 
 @pytest.fixture(params=[
+    ("gpt-6.3-astra", "GPT-6.3 Astra", 8, 40, .4, 10),
+    ("gpt-6.2-astra", "GPT-6.2 Astra", 8, 40, .4, 10),
+    ("gpt-6.2-sol", "GPT-6.2 Sol", 2, 10, .1, 2.5),
+    ("gpt-6-luna", "GPT-6 Luna", .1, .5, .01, .125),
     ("gpt-6.1-sol", "GPT-6.1 Sol", 2, 10, .1, 2.5),
     ("gpt-6.1-terra", "GPT-6.1 Terra", 1, 5, .05, 1.25),
-], ids=["sol", "terra"])
-def gpt61(request):
+], ids=["astra63", "astra62", "sol62", "luna", "sol61", "terra61"])
+def gpt6(request):
     return request.param
 
 
-def test_gpt61_offline_metadata_and_routing(gpt61):
+def test_gpt6_offline_metadata_and_routing(gpt6):
     from agents.agents import resolve_backend_target
-    model, display, input_price, output_price, cache_read, _ = gpt61
+    model, display, input_price, output_price, cache_read, _ = gpt6
     entry = next(r for r in list_available_models("openai") if r["model"] == model)
     assert entry["display"] == display
     assert (entry["context"], entry["input_cost"], entry["cache_read_cost"],
@@ -63,8 +67,8 @@ def test_gpt61_offline_metadata_and_routing(gpt61):
 
 
 @pytest.mark.parametrize("rank", [None, 0, 1, 2, 3, 4, 5])
-def test_gpt61_request_and_completed_usage(gpt61, rank):
-    model, _, input_price, output_price, cache_read, cache_write = gpt61
+def test_gpt6_request_and_completed_usage(gpt6, rank):
+    model, _, input_price, output_price, cache_read, cache_write = gpt6
     b = make_backend(model, reasoning_effort=rank)
     b._client.responses.create.return_value = iter([
         SimpleNamespace(type="response.output_text.delta", delta="OK"),
@@ -81,17 +85,25 @@ def test_gpt61_request_and_completed_usage(gpt61, rank):
         assert "reasoning" not in kwargs
     else:
         expected = ("none", "low", "medium", "high", "xhigh", "max")[rank]
-        if model == "gpt-6.1-sol" and rank == 0:
+        if model not in {"gpt-6.1-terra", "gpt-6-luna"} and rank == 0:
             expected = "low"
         assert kwargs["reasoning"] == {"effort": expected}
     assert kwargs["stream"] is True
+    if model in {"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna"}:
+        assert "temperature" not in kwargs
+        assert "top_p" not in kwargs
+        assert "instructions" not in kwargs
+        assert kwargs["input"][0]["role"] == "system"
+        assert kwargs["include"] == ["reasoning.encrypted_content"]
+    else:
+        assert kwargs["temperature"] == 1.0
     assert b.cost == pytest.approx(
         (400*input_price + 500*cache_read + 100*cache_write + 100*output_price)/1e6)
 
 
 @pytest.mark.parametrize("tokens,mult_in,mult_out", [(272000, 1, 1), (272001, 2, 1.5)])
-def test_gpt61_long_context_threshold(gpt61, tokens, mult_in, mult_out):
-    model, _, input_price, output_price, cache_read, cache_write = gpt61
+def test_gpt6_long_context_threshold(gpt6, tokens, mult_in, mult_out):
+    model, _, input_price, output_price, cache_read, cache_write = gpt6
     b = make_backend(model)
     assert b.calculate_cost(tokens, 100, cache_read_tokens=1000,
                             cache_creation_tokens=500) == pytest.approx(
@@ -117,14 +129,14 @@ def test_overlay_refresh_routing_and_no_shared_mutation(isolated_catalog):
     assert make_backend().SEND_TEMPERATURE is True
 
 
-def test_discovery_unknown_metadata_and_local_isolation(gpt61):
+def test_discovery_unknown_metadata_and_local_isolation(gpt6):
     catalog.apply_catalog([record()])
     with pytest.warns(RuntimeWarning, match="dollar budget cannot limit spending"):
         b = make_backend("future-chat")
     assert b.context_window_size == 0
     assert b.calculate_cost(1000, 1000) == 0
     with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test"}), mock.patch("openai.OpenAI"):
-        local = create_backend("openai", model=gpt61[0], base_url="http://localhost:8000/v1")
+        local = create_backend("openai", model=gpt6[0], base_url="http://localhost:8000/v1")
     assert local.context_window_size != 1050000
     assert local.MAX_COMPLETION_TOKENS == 16384
 

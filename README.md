@@ -468,20 +468,47 @@ agent -o -m gpt-6.1-sol --effort max "Your task"
 agent -o -m gpt-6.1-terra --effort medium "Your task"
 ```
 
-**Bundled GPT-6.1 models** (official metadata verified 2026-10-31; no discovery
-step required): both use the OpenAI Responses API with a 1,050,000-token context
-window and a 128,000-token output limit. Set `OPENAI_API_KEY` to use them.
+**Bundled current OpenAI text models** (new entries verified against official
+documentation 2026-12-13; no discovery step required): all models below use the
+OpenAI Responses API with a 1,050,000-token context window and a 128,000-token
+output limit. Set `OPENAI_API_KEY` to use them. Existing model registrations and
+your saved default are unchanged.
 
 | Model ID | Input / cached input / cache write / output ($ per 1M tokens) | Reasoning efforts |
 | --- | --- | --- |
+| `gpt-6.3-astra` | $8 / $0.40 / $10 / $40 | low, medium, high, xhigh, max |
+| `gpt-6.2-astra` | $8 / $0.40 / $10 / $40 | low, medium, high, xhigh, max |
+| `gpt-6.2-sol` | $2 / $0.10 / $2.50 / $10 | low, medium, high, xhigh, max |
+| `gpt-6-luna` | $0.10 / $0.01 / $0.125 / $0.50 | none, low, medium, high, xhigh, max |
 | `gpt-6.1-sol` | $2 / $0.10 / $2.50 / $10 | low, medium, high, xhigh, max |
 | `gpt-6.1-terra` | $1 / $0.05 / $1.25 / $5 | none, low, medium, high, xhigh, max |
 
-Sources: [Sol](https://developers.openai.com/api/docs/models/gpt-6.1-sol) and
+Sources: [Astra 6.3](https://developers.openai.com/api/docs/models/gpt-6.3-astra),
+[Astra 6.2](https://developers.openai.com/api/docs/models/gpt-6.2-astra),
+[Sol 6.2](https://developers.openai.com/api/docs/models/gpt-6.2-sol),
+[Luna](https://developers.openai.com/api/docs/models/gpt-6-luna),
+[Sol 6.1](https://developers.openai.com/api/docs/models/gpt-6.1-sol), and
 [Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra).
 Omitting `--effort` leaves the provider default; `--effort none` clamps to `low`
-for Sol but disables reasoning for Terra. Terra's cache-write rate assumes
-standard 30-minute retention, not the higher-priced 12-hour retention.
+for Astra/Sol but disables reasoning for Terra/Luna. Above 272,000 input tokens,
+input and cache rates double and output rates increase by 1.5x for the entire
+request. Cache-write rates assume standard 30-minute retention, not 12-hour
+retention. The four newly registered models omit the temperature parameter.
+
+```bash
+agent -o -m gpt-6.3-astra --effort high "Your task"
+agent -o -m gpt-6.2-sol --effort max "Your task"
+agent -o -m gpt-6-luna --effort none "Your task"
+```
+
+This registers text/image-to-text streaming with fixed reasoning effort, not
+native audio/video input, persistent reasoning, Pro mode, background completion
+windows, or additional service tiers. GPT-6.2+ can drop prior reasoning after
+conversation-prefix edits; `--preserve-reasoning` remains opt-in and cannot
+override provider prefix rules. See the
+[migration guide](https://developers.openai.com/api/docs/guides/latest-model/gpt-6.2-astra#update-api-and-model-parameters).
+Restart a running agent to load the updated bundled registry. Metadata and
+mocked-request tests do not verify live inference access for your account.
 
 **Bundled current Gemini text models** (official metadata verified 2026-11-22):
 set `GEMINI_API_KEY`; no discovery step is required.
