@@ -14,6 +14,7 @@ from ..llm_backend import (
     RATE_LIMIT,
     TRANSIENT,
     merge_consecutive_messages,
+    map_effort,
 )
 
 
@@ -51,22 +52,33 @@ class AnthropicBackend(LLMBackend):
         "claude-fable-5":              128_000,
     }
 
+    # Reviewed current models: numeric/request metadata lives in model_catalog.json.
+    # Explicit capabilities avoid guessing thinking support for imported/unknown IDs.
+    CURRENT_MODELS = frozenset({
+        "claude-fable-5-2", "claude-opus-5-5",
+        "claude-sonnet-5-5", "claude-haiku-5-5",
+    })
+    DEFAULT_THINKING_MODELS = CURRENT_MODELS | {"claude-opus-5", "claude-fable-5"}
+    EFFORT_LEVELS: tuple[str, ...] = ()
+
     # Models that support the thinking extension (reasoning tokens)
     THINKING_MODELS = {
         "claude-sonnet-4-6",
         "claude-opus-4-6",
         "claude-opus-5",
-    }
+        "claude-fable-5",
+    } | CURRENT_MODELS
 
     # Models that require adaptive thinking type (vs "enabled")
     ADAPTIVE_THINKING_MODELS = {
         "claude-sonnet-4-6",
         "claude-opus-4-6",
         "claude-opus-5",
-    }
+        "claude-fable-5",
+    } | CURRENT_MODELS
 
     # Models that do not support the temperature parameter
-    NO_TEMPERATURE_MODELS = {"claude-fable-5", "claude-opus-5"}
+    NO_TEMPERATURE_MODELS = {"claude-fable-5", "claude-opus-5"} | CURRENT_MODELS
 
     # Thinking budget for "enabled"-mode thinking only.  All current
     # models are adaptive (the model decides how much to think and no
@@ -79,8 +91,9 @@ class AnthropicBackend(LLMBackend):
         """Check if thinking is enabled via environment variable.
 
         Set CLAUDE_THINKING_ENABLED=true to enable extended thinking.
-        Defaults to disabled to avoid unexpected cost increases (thinking
-        tokens are billed at output token rates).
+        Opts older models into thinking and requests readable summaries on
+        default-on models. A false value cannot disable default-on thinking;
+        use reasoning effort to reduce its cost.
         """
         env_enabled = os.getenv("CLAUDE_THINKING_ENABLED", "false").lower().strip()
         return env_enabled in ("true", "1", "yes")
@@ -129,7 +142,10 @@ class AnthropicBackend(LLMBackend):
         self.cache_step = cache_step
 
         # Thinking extension configuration
-        self._thinking_enabled = self._get_thinking_enabled()
+        self._thinking_summaries = self._get_thinking_enabled()
+        self._thinking_enabled = (
+            self._thinking_summaries or model in self.DEFAULT_THINKING_MODELS
+        )
         self._thinking_budget = self._get_thinking_budget()
 
         # Whether the model is known to support the thinking API parameter.
@@ -206,11 +222,19 @@ class AnthropicBackend(LLMBackend):
             return 0.0
         input_cost = pricing["input_token_cost"]
         output_cost = pricing["output_token_cost"]
+        # Anthropic's input_tokens excludes cache reads/writes. Haiku 5.5's
+        # tier boundary includes all three and prices the entire request.
+        total_input = input_tokens + cache_creation_tokens + cache_read_tokens
+        threshold = pricing.get("long_context_threshold")
+        long_context = threshold is not None and total_input > threshold
+        input_multiplier = pricing.get("long_input_multiplier", 1) if long_context else 1
+        output_multiplier = pricing.get("long_output_multiplier", 1) if long_context else 1
         cost = (
-            input_tokens * input_cost
-            + cache_creation_tokens * input_cost * 1.25
-            + cache_read_tokens * pricing.get("cache_read_cost", input_cost * 0.10)
-            + output_tokens * output_cost
+            (input_tokens * input_cost
+             + cache_creation_tokens * pricing.get("cache_write_cost", input_cost * 1.25)
+             + cache_read_tokens * pricing.get("cache_read_cost", input_cost * 0.10))
+            * input_multiplier
+            + output_tokens * output_cost * output_multiplier
         ) / 1_000_000
         return cost
 
@@ -291,11 +315,17 @@ class AnthropicBackend(LLMBackend):
         """Extra provider-specific keyword arguments for the stream call.
 
         Merged into ``stream_kwargs`` by ``_get_response``.  The base
-        implementation returns an empty dict; subclasses (e.g. DeepSeek)
-        override it to inject endpoint-specific parameters without
-        duplicating the whole request method.
+        implementation forwards explicit effort for reviewed catalog models;
+        subclasses (e.g. DeepSeek) override it for their own endpoint.
         """
-        return {}
+        requested = getattr(self, "reasoning_effort", None)
+        if requested is None:
+            return {}
+        effort = map_effort(requested, self.EFFORT_LEVELS, None)
+        if effort is None:
+            return {}
+        # extra_body works with older SDKs lacking an output_config argument.
+        return {"extra_body": {"output_config": {"effort": effort}}}
 
     def _thinking_config(self) -> dict | None:
         """The ``thinking`` field for the next stream call, or ``None``.
@@ -311,7 +341,11 @@ class AnthropicBackend(LLMBackend):
         field.
         """
         if self.model in self.ADAPTIVE_THINKING_MODELS:
-            return {"type": "adaptive"}
+            config = {"type": "adaptive"}
+            if (self.model in self.DEFAULT_THINKING_MODELS
+                    and self._thinking_summaries):
+                config["display"] = "summarized"
+            return config
         return {"type": "enabled", "budget_tokens": self._thinking_budget}
 
     def _get_response(self, system_prompt: str, context: list[dict]):
@@ -357,7 +391,11 @@ class AnthropicBackend(LLMBackend):
             system=system_value,
             messages=api_messages,
         )
-        if self.model not in self.NO_TEMPERATURE_MODELS:
+        send_temperature = (
+            self.model not in self.NO_TEMPERATURE_MODELS
+            and getattr(self, "SEND_TEMPERATURE", True)
+        )
+        if send_temperature:
             stream_kwargs["temperature"] = self.temperature
 
         # Provider-specific extras (e.g. DeepSeek's output_config.effort).
@@ -376,11 +414,11 @@ class AnthropicBackend(LLMBackend):
             # Anthropic API requires temperature=1 when thinking is enabled.
             # Only enforce this for the Anthropic API; local servers may
             # not have this constraint.
-            if not self.is_local:
+            if not self.is_local and send_temperature:
                 stream_kwargs["temperature"] = 1
 
-        # Set beta headers for non-local models
-        if not self.is_local:
+        # Current models need no legacy output/caching/interleaving betas.
+        if not self.is_local and self.model not in self.DEFAULT_THINKING_MODELS:
             beta_features = ["output-128k-2025-02-19", "prompt-caching-2024-07-31"]
             if self._supports_thinking_api and self._thinking_enabled:
                 beta_features.append("interleaved-thinking-2025-05-14")

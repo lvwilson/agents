@@ -279,13 +279,15 @@ class TestThinkingConfigShapes(unittest.TestCase):
         # clamped below max_output.
         from agents.backends.anthropic_backend import AnthropicBackend
         with mock.patch.dict(os.environ, {"CLAUDE_API_KEY": "sk-test",
-                                          "CLAUDE_THINKING_ENABLED": "true"}):
-            with mock.patch("anthropic.Anthropic"):
-                backend = AnthropicBackend(model="claude-fable-5")
+                                          "CLAUDE_THINKING_ENABLED": "true",
+                                          "CLAUDE_THINKING_BUDGET": "999999"}):
+            with mock.patch("anthropic.Anthropic"), mock.patch.object(
+                    AnthropicBackend, "THINKING_MODELS", {"hypothetical-enabled-model"}):
+                backend = AnthropicBackend(model="hypothetical-enabled-model")
         cfg = backend._thinking_config()
         self.assertEqual(cfg["type"], "enabled")
         self.assertLess(cfg["budget_tokens"],
-                        AnthropicBackend.MODEL_MAX_OUTPUT["claude-fable-5"])
+                        128_000)
 
     def test_deepseek_sends_bare_enabled_no_budget(self):
         backend = _make_deepseek()

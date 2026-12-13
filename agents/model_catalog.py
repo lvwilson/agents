@@ -26,7 +26,7 @@ _PRICE_FIELDS = {
     "long_context_threshold", "long_input_multiplier", "long_output_multiplier",
 }
 _REQUEST_FIELDS = {"max_output", "effort_levels", "send_temperature"}
-_OPENAI_PRICES = {
+_TIER_PRICES = {
     "cache_write_cost", "long_context_threshold",
     "long_input_multiplier", "long_output_multiplier",
 }
@@ -68,8 +68,8 @@ def validate_catalog(data: object) -> list[dict]:
         for field in ("context", "max_output"):
             if field in record and (type(record[field]) is not int or record[field] <= 0):
                 raise ValueError(f"{field} must be a positive integer")
-        if provider not in {"openai", "gemini"} and set(record) & _REQUEST_FIELDS:
-            raise ValueError("request-option metadata supports openai and gemini only")
+        if provider not in {"openai", "gemini", "anthropic"} and set(record) & _REQUEST_FIELDS:
+            raise ValueError("request-option metadata supports openai, gemini and anthropic only")
         if "send_temperature" in record and type(record["send_temperature"]) is not bool:
             raise ValueError("send_temperature must be boolean")
         if "effort_levels" in record:
@@ -100,8 +100,8 @@ def validate_catalog(data: object) -> list[dict]:
             if (not isinstance(prices, dict) or set(prices) - _PRICE_FIELDS
                     or not {"input_token_cost", "output_token_cost", "cache_read_cost"} <= set(prices)):
                 raise ValueError("pricing requires input_token_cost, output_token_cost and cache_read_cost")
-            if provider != "openai" and set(prices) & _OPENAI_PRICES:
-                raise ValueError("tier/cache-write pricing metadata supports openai only")
+            if provider not in {"openai", "anthropic"} and set(prices) & _TIER_PRICES:
+                raise ValueError("tier/cache-write pricing metadata supports openai and anthropic only")
             if provider != "gemini" and "cache_storage_cost_per_hour" in prices:
                 raise ValueError("cache storage pricing supports gemini only")
             for name, value in prices.items():
@@ -233,7 +233,8 @@ def apply_backend_metadata(backend) -> None:
     for field, table in (("display", "MODEL_DISPLAY_NAMES"),
                          ("context", "MODEL_CONTEXT_WINDOWS"),
                          ("pricing", "MODEL_PRICING"),
-                         ("max_output", "MODEL_MAX_COMPLETION")):
+                         ("max_output", "MODEL_MAX_OUTPUT" if provider == "anthropic"
+                          else "MODEL_MAX_COMPLETION")):
         values = copy.deepcopy(getattr(backend, table, {}))
         if field in record:
             values[backend.model] = record[field]

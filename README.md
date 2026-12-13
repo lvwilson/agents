@@ -232,8 +232,10 @@ API keys always come from the environment (`CLAUDE_API_KEY`, `OPENAI_API_KEY`,
 `CEREBRAS_API_KEY`, …) — never from the files.
 
 **Thinking / reasoning effort.** Some providers think on every call (Cerebras,
-DeepSeek, Kimi, MiniMax), Anthropic's extended thinking is opt-in
-(`CLAUDE_THINKING_ENABLED=true`), and OpenAI/Gemini leave it to the server.
+DeepSeek, Kimi, MiniMax). Current Claude models use adaptive thinking by default;
+older Claude 4.6 models opt in with `CLAUDE_THINKING_ENABLED=true`. On default-on
+Claude models that flag requests readable thinking summaries, not an on/off
+switch. OpenAI/Gemini leave reasoning to the server.
 One knob covers all of them: `-e/--effort` (or the `effort` key above) —
 `none`, `low`, `medium`, `high`, `xhigh`, `max` — normalised once and clamped
 per provider, so a request never 400s (e.g. `-e off` on Cerebras qwen turns
@@ -568,6 +570,48 @@ Sources: [Carbon](https://aistudio.google.com/docs/models/gemini-4-carbon),
 [pricing](https://aistudio.google.com/docs/pricing),
 [thinking](https://aistudio.google.com/docs/thinking), and
 [deprecations](https://aistudio.google.com/docs/deprecations).
+
+### Current Anthropic models (verified 2026-12-13)
+
+| Model ID | Input / cache read / output ($/M tokens) | Default effort |
+|---|---|---|
+| `claude-fable-5-2` | $8 / $0.20 / $40 | high |
+| `claude-opus-5-5` | $4 / $0.20 / $20 | medium |
+| `claude-sonnet-5-5` | $2 / $0.10 / $10 | high |
+| `claude-haiku-5-5` | $0.10 / $0.01 / $0.50 through 100,000 prompt tokens; $0.50 / $0.05 / $2.50 above | medium |
+
+All four support text/image input, text output, a 1,000,000-token context, and
+128,000 streaming output tokens (thinking included). Haiku's threshold counts
+**all input, including cache reads and writes**; crossing it applies the higher
+rates to the entire request, including output. The other three have no
+long-context surcharge. Five-minute cache writes cost 1.25× the input rate.
+
+Adaptive thinking is the default on all four; Fable 5.2 and Opus 5.5 cannot
+disable it. `--effort` supports `low`, `medium`, `high`, `xhigh`, and `max`;
+`none` clamps to `low` (it does not turn thinking off). Omitting effort preserves
+the model's server default. The harness keeps adaptive mode rather than selecting
+Sonnet's `between_tools` or Haiku's `disabled` modes. Set
+`CLAUDE_THINKING_ENABLED=true` to request streamed readable thinking summaries;
+otherwise current models return signed thinking blocks with text omitted.
+Sampling parameters and obsolete beta headers are omitted on the new models.
+Effort is forwarded using the SDK's `extra_body` for compatibility with older SDKs.
+
+Older registered models and your selected default/settings are retained.
+`--preserve-reasoning` remains opt-in; when enabled, keep conversation prefixes
+unchanged because newer Claude thinking signatures are bound to the conversation.
+This update does not add native API tool execution, fast/batch modes, 1-hour
+caching, or restricted-access Mythos models. Fable 5.2 has model-specific data
+retention requirements; check Anthropic's documentation before using it.
+Metadata and SDK serialization are tested offline; live inference/access is not
+verified by listing a model.
+
+Sources: [Fable 5.2](https://platform.claude.com/docs/en/models/fable-5-2/overview),
+[Opus 5.5](https://platform.claude.com/docs/en/models/opus-5-5/overview),
+[Sonnet 5.5](https://platform.claude.com/docs/en/models/sonnet-5-5/overview),
+[Haiku 5.5](https://platform.claude.com/docs/en/models/haiku-5-5/overview),
+[thinking](https://platform.claude.com/docs/en/build-with-claude/thinking),
+[effort](https://platform.claude.com/docs/en/build-with-claude/effort), and
+[pricing](https://platform.claude.com/docs/en/about-claude/pricing).
 
 After updating an editable installation, reinstall with `pip install -e .` to
 register the `agent-model` and `agent-models` executables. Alternatively, use

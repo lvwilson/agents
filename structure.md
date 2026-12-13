@@ -120,24 +120,24 @@ agents/                          ← repo root
 ### Model discovery and catalog overlays
 
 - **`agents/model_catalog.py`** — Strict version-1 JSON schema, offline bundled/user metadata merging, cross-provider ownership validation, atomic explicit updates, and per-instance metadata application before backend initialization. User overlay: `~/.agents/model_catalog.json`, overridable with `AGENT_MODEL_CATALOG`. Backend class dictionaries remain unchanged; generic local OpenAI-compatible clients do not inherit hosted metadata.
-- **`agents/model_catalog.json`** — Reviewed, packaged additions; GPT-6.1 Sol and Terra with documented pricing, long-context tier, context/output limits, and reasoning efforts.
+- **`agents/model_catalog.json`** — Reviewed, packaged OpenAI, Gemini, and Anthropic metadata with source URLs and verification dates; pricing/tiering, context/output limits, supported efforts, and sampling restrictions.
 - **`agents/model_discovery.py`** — Explicit model-list adapters for OpenAI, Anthropic, Cerebras, DeepSeek, Gemini, and Kimi. Fixed HTTPS destinations, no redirects, bounded responses/timeouts/pagination, no guessed pricing/capabilities. MiniMax remains import-only.
 - **`agents/cli/models_cli.py`** — `agent-model` (compatibility alias `agent-models`): `list [--provider NAME] [--table]`, `set-default MODEL` (alias `set`) with shared global/project selection options, `discover PROVIDER [--model ID] [--apply]`, and `import FILE [--apply]`. JSON listing by default, diagnostics stderr; catalog updates preview by default. Only explicit `set-default`/`set` writes default configuration, using `tools/default_model.py` shared validation and atomic persistence. No agent startup or inference calls.
-- **Integration** — `list_available_models()` overlays the same metadata consumed by backend instances. `_online_models()` refreshes from the offline catalog so explicit updates are visible without stale routing caches. OpenAI reads per-model output/effort/temperature options and tier/cache-write pricing; Anthropic-compatible billing honors declared cache-read rates.
+- **Integration** — `list_available_models()` overlays the same metadata consumed by backend instances. `_online_models()` refreshes from the offline catalog so explicit updates are visible without stale routing caches. OpenAI and Anthropic read per-model output/effort/temperature options and tier/cache-write pricing; Gemini uses its provider-specific caching and thinking controls. Metadata remains isolated per backend instance.
 - **Tests** — `tests/test_model_discovery.py` covers malformed catalogs, ownership collisions, atomic failures, adapter authentication/pagination, CLI preview/apply, metadata isolation, and Sol/Terra request/billing integration.
 
 ### `agents/backends/anthropic_backend.py` — Claude Provider
 
 - **`AnthropicBackend(LLMBackend)`** — Uses `anthropic` SDK.
 - **Prompt caching:** Anthropic-specific `cache_control: {"type": "ephemeral"}` annotations. `mark_for_caching()` and `trim_cache_blocks()` manage up to 2 active cache blocks. System prompt is always wrapped as a cacheable content block. Cache blocks placed every `cache_step` calls (default 2).
-- **Pricing:** Per-model dicts for input/output/cache-creation(1.25×)/cache-read(0.1×) costs.
-- **Context windows:** Per-model, all currently 200K.
+- **Pricing:** Catalog input/output/cache-write/cache-read rates, with legacy 1.25× write/0.1× read fallbacks. Haiku 5.5 prices the entire request at 5× above 100K total input tokens (including cache reads/writes).
+- **Context windows:** Per-model; the four current Claude models use 1M tokens, loaded from the reviewed catalog.
 - **MiniMax routing:** Special API key validation for MiniMax models (prefix check).
 - **Error classification:** `anthropic.RateLimitError` → `RATE_LIMIT`, everything else → `TRANSIENT`.
 - **Streaming:** Uses `client.messages.stream()` context manager; event-based iteration when thinking is on (or for local servers) so interleaved thinking/text blocks are handled correctly.
-- **Thinking:** All current models are **adaptive** — `thinking={"type":"adaptive"}` is sent and the model decides depth; no `budget_tokens` is sent. The budget machinery (`DEFAULT_THINKING_BUDGET = 8192`, `CLAUDE_THINKING_BUDGET`, context/max-output clamp) is dormant and only reaches the wire on a non-adaptive "enabled"-mode model (see `_thinking_config()`). Opt-in via `CLAUDE_THINKING_ENABLED=true` (default off). See "Thinking / reasoning controls" below.
-- **max_tokens:** 128,000 per model (`MODEL_MAX_OUTPUT`). Output-128k + prompt-caching beta headers.
-- **Response handling:** Skips `ThinkingBlock` objects (reasoning is streamed to the UI and deliberately never re-enters context), concatenates all `TextBlock`s. Falls back to an error message if no text content.
+- **Thinking:** The latest Fable 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 models use adaptive thinking by default, as do retained Opus 5/Fable 5. `CLAUDE_THINKING_ENABLED=true` requests readable summaries on these models and opts older Claude 4.6 models into thinking. No adaptive budget is sent. Explicit effort uses catalog-supported levels via `extra_body.output_config.effort`; omission keeps server defaults, and `none` clamps to `low` on current models. Unknown IDs gain no inferred thinking/effort capability.
+- **max_tokens:** 128,000 for current models, with per-instance catalog overrides applied to `MODEL_MAX_OUTPUT`. Current models omit sampling parameters and legacy beta headers, even with thinking enabled or a proxy endpoint.
+- **Response handling:** Always iterates stream events, dispatching thinking/text separately; concatenates text blocks only for command parsing. Signed thinking blocks (including empty thinking text) are captured separately for opt-in same-model replay; prefix edits may invalidate newer signatures. No native API tool execution is added.
 
 ### `agents/backends/openai_backend.py` — OpenAI Provider
 
