@@ -85,7 +85,13 @@ class TestProcessContentEndSession(unittest.TestCase):
         with mock.patch(
             "agents.tools.parser._execute_command"
         ) as fake_exec:
-            result, images = process_content(_sentinel_payload())
+            status = mock.Mock()
+            result, images = process_content(
+                _sentinel_payload(), on_command_status=status
+            )
+        self.assertEqual(status.call_args_list, [
+            mock.call("end_session", None), mock.call("end_session", True),
+        ])
         self.assertEqual(result, "End.")
         self.assertEqual(images, [])
         self.assertFalse(
@@ -257,6 +263,24 @@ class TestIterateEndSession(unittest.TestCase):
         self.assertIn("Command: end_session", text)
         self.assertIn("shipped the feature", text)
         self.assertIsNotNone(extract_completion(text))
+
+    def test_accepted_end_displays_success_even_if_task_failed(self):
+        agent = _make_agent()
+        response = _sentinel_payload("could not finish", success="False")
+        agent.client.generate_response = mock.Mock(return_value=response.replace(
+            "Command: end_session", 'Command: end_session --description "Finish the session"'
+        ))
+
+        with mock.patch.object(agents_module, "CommandBatchDisplay") as batch:
+            display = batch.return_value.__enter__.return_value
+            self.assertFalse(agent._iterate())
+
+        display.queue.assert_called_once_with(("Finish the session",))
+        self.assertEqual(display.status.call_args_list, [
+            mock.call("Finish the session", None),
+            mock.call("Finish the session", True),
+        ])
+        self.assertFalse(_find_latest_completion(agent.context).success)
 
     def test_sentinel_with_other_command_continues_with_notice(self):
         agent = _make_agent()

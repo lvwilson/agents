@@ -284,7 +284,7 @@ _FENCE_5 = "`" * 5
 #: 5-backtick payload block (the completion note); used by
 #: :func:`strip_end_session` to remove the whole span.
 _END_SESSION_SPAN_RE = re.compile(
-    r"^[ \t]*Command:\s*end_session(?:[ \t].*)?[ \t]*\r?\n?"
+    r"^[ \t]*Command:\s*end_session(?:[ \t](?P<arguments>.*))?[ \t]*\r?\n?"
     r"(?:" + _FENCE_5 + r"(?:[\w#\+\-]+)?\s*[\s\S]*?" + _FENCE_5 + r")?"
     r"[ \t]*\r?\n?",
     re.MULTILINE | re.IGNORECASE,
@@ -312,8 +312,21 @@ def strip_end_session(content):
         tuple: ``(cleaned_content, found)`` where *found* is True if at
         least one end_session command line was present.
     """
-    cleaned, count = re.subn(_END_SESSION_SPAN_RE, "", content)
-    return cleaned, count > 0
+    cleaned, labels = extract_end_session_commands(content)
+    return cleaned, bool(labels)
+
+
+def extract_end_session_commands(content):
+    """Strip completion directives and return their display labels."""
+    labels = []
+
+    def replace(match):
+        description, _ = _split_description((match["arguments"] or "").lstrip())
+        labels.append(description or END_SESSION_COMMAND)
+        return ""
+
+    cleaned = _END_SESSION_SPAN_RE.sub(replace, content)
+    return cleaned, tuple(labels)
 
 
 def filter_content(content):
@@ -336,7 +349,8 @@ def filter_content(content):
 
 
 def process_content(content, blocked_commands=None, on_command_status=None, *,
-                    show_commands=False, on_command_queue=None):
+                    show_commands=False, on_command_queue=None,
+                    end_session_labels=()):
     """Parse and execute all commands from LLM output.
 
     An explicit ``end_session`` command is never dispatched: on its own
@@ -350,7 +364,9 @@ def process_content(content, blocked_commands=None, on_command_status=None, *,
             description or, if omitted, the command name. ``None`` means starting;
             True/False means complete/failed. Never changes tool output.
         on_command_queue: Optional callback receiving the ordered display labels
-            of the dispatchable batch, before any status events.
+            of the batch, before any status events.
+        end_session_labels: Labels of completion directives removed before
+            clipping. These are resolved after the remaining commands.
         show_commands: Echo live shell output even for described commands.
         blocked_commands: Optional iterable of command names to reject.
             Blocked commands — including one wrapped in ``deep_read`` —
@@ -372,27 +388,25 @@ def process_content(content, blocked_commands=None, on_command_status=None, *,
     response = ""
     image_data_tuple_array = []
 
-    # Explicit end_session handling (self-consistency for direct
-    # callers — Agent._iterate strips it before calling): alone it is
-    # an intentional stop; alongside other commands it is rejected and
-    # the rest run anyway.
-    reject_prefix = ""
-    if any(c.command.lower() == END_SESSION_COMMAND for c in commands):
-        commands = [
-            c for c in commands
-            if c.command.lower() != END_SESSION_COMMAND
-        ]
-        if not commands:
-            return "End.", []
-        reject_prefix = END_SESSION_REJECTED_NOTICE + "\n"
-
-    if len(commands) == 0:
+    # Completion is a control directive, not a tool. It gets a display
+    # status but cannot make a completion-only turn look like tool output.
+    commands.extend(
+        CommandInfo(END_SESSION_COMMAND, "", None, label)
+        for label in end_session_labels
+    )
+    if not commands:
         return "End.", []
 
+    has_tools = any(c.command.lower() != END_SESSION_COMMAND for c in commands)
+    rejected = False
     labels = tuple(c.description or c.command for c in commands)
     _notify_display(on_command_queue, labels)
     for command, label in zip(commands, labels):
         _notify_display(on_command_status, label, None)
+        if command.command.lower() == END_SESSION_COMMAND:
+            rejected = has_tools
+            _notify_display(on_command_status, label, not has_tools)
+            continue
         echo_token = functions._echo_shell_output.set(
             show_commands or not command.description
         )
@@ -406,7 +420,11 @@ def process_content(content, blocked_commands=None, on_command_status=None, *,
         _notify_display(on_command_status, label, success)
         response += text
         image_data_tuple_array.extend(images)
-    return reject_prefix + response, image_data_tuple_array
+    if not has_tools:
+        return "End.", []
+    if rejected:
+        response = END_SESSION_REJECTED_NOTICE + "\n" + response
+    return response, image_data_tuple_array
 
 
 def _notify_display(callback, *args):

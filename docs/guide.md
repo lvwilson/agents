@@ -55,10 +55,13 @@ before execution begins. Every command uses this same feedback; the spinner is
 replaced by a green tick or red cross when execution finishes. Streamed shell
 output stays above the status line.
 Non-interactive logs retain only the completed line. Queued commands are
-reported individually, in execution order. This feedback comes
-from the harness, not from model-written status text, and goes to `/dev/tty`
-(or stderr when no terminal is available), leaving stdout and model-visible
-tool results unchanged.
+reported individually, in execution order. `end_session` also gets a status
+line: a tick means the completion request was accepted, while a cross means
+it was rejected because other commands ran in the same response. The final
+completion panel separately reports whether the task succeeded.
+This feedback comes from the harness, not from model-written status text, and
+goes to `/dev/tty` (or stderr when no terminal is available), leaving stdout
+and model-visible tool results unchanged.
 
 Shell commands run without keyboard input; supply input explicitly with a pipe,
 redirection, or heredoc. The runner defaults common pager settings to `cat`.

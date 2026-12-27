@@ -25,8 +25,7 @@ from .tools import process_content, filter_content, terminate_process
 from .tools import get_default_shell
 from .tools.parser import (
     END_SESSION_RE,
-    END_SESSION_REJECTED_NOTICE,
-    strip_end_session,
+    extract_end_session_commands,
 )
 from .tools import register_llm as _register_summarize_llm
 from .tools import register_pool as _register_pool
@@ -1551,8 +1550,8 @@ class Agent:
         # are accounted for — they are real LLM spend.
         self.client.record_step_metrics()
 
-        # Explicit end_session handling.  The command never reaches the
-        # command pipeline: on its own it ends the session (as a
+        # Explicit end_session handling. The command is never dispatched:
+        # on its own it ends the session (as a
         # completion block used to); queued alongside other commands it
         # is REJECTED — the other commands still run (so the model
         # reflects on their fresh output) and a notice tells the model
@@ -1560,7 +1559,8 @@ class Agent:
         # end_session attempt is resolved within its own turn.  The
         # strip happens before filter_content so the filter never clips
         # a queued read command that precedes the end_session line.
-        stripped_response, end_session_requested = strip_end_session(response)
+        stripped_response, end_session_labels = extract_end_session_commands(response)
+        end_session_requested = bool(end_session_labels)
 
         # Filter response content.  The transcript keeps the FULL turn
         # (sentinel line + completion payload intact): run_agent()
@@ -1619,6 +1619,7 @@ class Agent:
                 response,
                 on_command_status=display.status,
                 on_command_queue=display.queue,
+                end_session_labels=end_session_labels,
                 show_commands=self.show_commands,
                 blocked_commands=(PLANNING_MODE_BLOCKED_COMMANDS
                                   if self.planning_mode else None),
@@ -1662,14 +1663,6 @@ class Agent:
                     "back to the agent",
                     style="warning",
                 )
-
-        # end_session was requested on the same turn as other commands:
-        # the commands ran anyway, so refuse the end attempt and make
-        # the model reflect on their output before re-issuing it alone.
-        if end_session_requested and command_called:
-            command_response = (
-                END_SESSION_REJECTED_NOTICE + "\n" + command_response
-            )
 
         # Check compute budget
         if self.client.cost > 0.80 * self.compute_budget:

@@ -28,9 +28,8 @@ def test_queued_commands_report_in_execution_order():
     assert events == [("read_file", None), ("read_file", True)] * 2
 
 
-@pytest.mark.parametrize("text", ["plain prose", "Command: end_session"])
-def test_no_execution_has_no_feedback(text):
-    assert execute(text) == (("End.", []), [])
+def test_no_execution_has_no_feedback():
+    assert execute("plain prose") == (("End.", []), [])
 
 
 def test_unknown_command_fails():
@@ -422,7 +421,9 @@ def test_described_wrapper_is_still_blocked_and_reports_failure():
 
 
 def test_described_end_session_is_still_a_sentinel():
-    assert execute('Command: end_session --description "Finish the session"') == (("End.", []), [])
+    assert execute('Command: end_session --description "Finish the session"') == (
+        ("End.", []), [("Finish the session", None), ("Finish the session", True)]
+    )
 
 
 def test_description_is_bounded_for_display():

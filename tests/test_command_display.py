@@ -230,16 +230,28 @@ def test_live_batch_updates_duplicate_labels_and_keeps_real_outcomes(interrupted
     assert ui._active_command_batch.get() is None
 
 
-def test_execution_queue_reports_only_the_dispatched_batch():
-    queue = mock.Mock()
+def test_execution_queue_reports_rejected_completion_but_not_clipped_commands():
+    terminal = io.StringIO()
+    console = Console(file=terminal, force_terminal=True, color_system="standard",
+                      theme=ui.agent_theme)
     text = (
         'Command: read_file --description "Read one" one\n'
         'Command: read_file --description "Read two" two\n'
         'Command: write_file --description "Clipped" three\n'
         'Command: end_session --description "Finish"\n'
     )
-    with mock.patch.object(parser, "_process_command", return_value=("ok\n", [], True)):
-        cleaned, _ = parser.strip_end_session(text)
-        result, _ = parser.process_content(parser.filter_content(cleaned), on_command_queue=queue)
-    queue.assert_called_once_with(("Read one", "Read two"))
-    assert result == "ok\nok\n"
+    cleaned, labels = parser.extract_end_session_commands(text)
+    with mock.patch.object(ui, "_get_console", return_value=console), \
+         mock.patch.object(parser, "_process_command", return_value=("ok\n", [], True)) as execute:
+        with ui.CommandBatchDisplay() as display:
+            result, _ = parser.process_content(
+                parser.filter_content(cleaned), end_session_labels=labels,
+                on_command_queue=display.queue, on_command_status=display.status,
+            )
+
+    assert display.rows == [
+        ("Read one", "success"), ("Read two", "success"), ("Finish", "failed"),
+    ]
+    assert "\x1b[94m  → Finish\x1b[0m\x1b[91m ✗" in terminal.getvalue()
+    assert execute.call_count == 2
+    assert result == parser.END_SESSION_REJECTED_NOTICE + "\n" + "ok\nok\n"

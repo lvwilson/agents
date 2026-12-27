@@ -149,9 +149,11 @@ class TestOneShotSummarizeDoesNotClobberTracking(unittest.TestCase):
         from agents.tools import summarize as _sum_mod
 
         def fake_process_content(response, blocked_commands=None, on_command_status=None,
-                                 *, show_commands=False, on_command_queue=None):
+                                 *, show_commands=False, on_command_queue=None,
+                                 end_session_labels=()):
             self.assertTrue(callable(on_command_status))
             self.assertTrue(callable(on_command_queue))
+            self.assertEqual(end_session_labels, ())
             # What the real dispatch does for 'Command: summarize …':
             # call the registered one-shot LLM with a small fresh
             # conversation (the registered closure must restore the
