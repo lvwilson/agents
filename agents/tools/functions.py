@@ -8,16 +8,18 @@ command names to functions in this module via ``getattr(functions, name)``.
 
 import atexit as _atexit
 import difflib
-import io
+import errno as _errno
 import os
 import pty
 import pwd
+import select as _select
 import signal
 import subprocess
 import sys
-import threading
+import termios as _termios
 from contextvars import ContextVar as _ContextVar
 
+from ..processes import stop_process_tree as _stop_process_tree
 from .outcomes import ToolOutput
 
 from . import code_scissors
@@ -106,6 +108,15 @@ def get_default_shell():
 _echo_shell_output = _ContextVar("echo_shell_output", default=True)
 
 
+_INTERACTIVE_GUIDANCE = (
+    "Interactive terminal commands and pagers are not supported. "
+    "Retry without a pager (for example, `git --no-pager diff`), "
+    "use `cat`, `head`, or `sed` for file output, or use the command's "
+    "non-interactive or batch option and provide any required input explicitly."
+)
+_PAGER_ENV = {"PAGER": "cat", "GIT_PAGER": "cat", "MANPAGER": "cat", "SYSTEMD_PAGER": "cat"}
+
+
 def run_console_command(command: str, backtick_content: str = None) -> str:
     """Execute a console command via the user's shell and return its output.
 
@@ -124,15 +135,67 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
             return s[1:-1]
         return s
 
-    # Reader threads do not inherit the dispatcher's context variable.
     echo_output = _echo_shell_output.get()
 
-    def _read_output(fd, output_list):
+    try:
+        output = []
+        master_fd = slave_fd = None
         try:
+            master_fd, slave_fd = pty.openpty()
+            # Preserve scripts verbatim; only inline commands have the
+            # legacy outer quote and escaped quote handling.
+            if backtick_content is not None:
+                stripped_command = backtick_content.strip()
+            elif "\n" in command:
+                stripped_command = command.strip()
+            else:
+                stripped_command = _strip_quotes(command)
+                stripped_command = stripped_command.replace('\\"', '"')
+
+            shell_path = get_default_shell()
+            popen_kwargs = dict(
+                shell=True, stdin=subprocess.DEVNULL, stdout=slave_fd,
+                stderr=slave_fd, close_fds=True, start_new_session=True,
+                env={**os.environ, **_PAGER_ENV},
+            )
+            if shell_path:
+                popen_kwargs["executable"] = shell_path
+
+            _process = subprocess.Popen(stripped_command, **popen_kwargs)
+            os.close(slave_fd)
+            slave_fd = None
+
+            # Observe terminal state rather than inspecting shell syntax or
+            # matching output. Pagers and TUIs disable canonical input so
+            # they can read individual keystrokes, even via the output PTY.
+            # Poll during quiet periods too: a program need not emit a prompt.
+            terminal_poll = _select.poll()
+            terminal_poll.register(master_fd, _select.POLLIN)
             while True:
-                raw = os.read(fd, io.DEFAULT_BUFFER_SIZE)
-                if not raw:
-                    break
+                raw = None
+                if terminal_poll.poll(50):
+                    try:
+                        raw = os.read(master_fd, 8192)
+                    except OSError as exc:
+                        # Linux PTY masters signal EOF with EIO.
+                        if exc.errno != _errno.EIO:
+                            raise
+                        break
+                    if not raw:
+                        break
+                try:
+                    canonical_input = _termios.tcgetattr(master_fd)[3] & _termios.ICANON
+                except _termios.error as exc:
+                    # Some systems lose terminal attributes when the last
+                    # slave closes. Keep draining any remaining output.
+                    if exc.args[0] not in (_errno.EIO, _errno.ENXIO):
+                        raise
+                    canonical_input = True
+                if not canonical_input:
+                    _stop_process_tree(_process)
+                    return ToolOutput(_INTERACTIVE_GUIDANCE, False)
+                if raw is None:
+                    continue
                 try:
                     data = raw.decode("utf-8")
                 except UnicodeDecodeError:
@@ -142,72 +205,17 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
                     if not ui._print_command_output(data):
                         _get_tty().write(data)
                         _get_tty().flush()
-                output_list.append(data)
-        except OSError:
-            pass
-
-    try:
-        output = []
-        success = False
-        master_fd = slave_fd = None
-        output_thread = None
-        try:
-            master_fd, slave_fd = pty.openpty()
-            # Use backtick content as the command if provided (multi-line
-            # support).  Backtick content is passed to the shell verbatim
-            # (no quote stripping/unescaping) so scripts are not mangled.
-            if backtick_content is not None:
-                stripped_command = backtick_content.strip()
-            elif "\n" in command:
-                # Multi-line script arrived via the positional argument
-                # (e.g. backtick block with no inline command) — verbatim.
-                stripped_command = command.strip()
-            else:
-                stripped_command = _strip_quotes(command)
-                stripped_command = stripped_command.replace('\\"', '"')
-
-            shell_path = get_default_shell()
-            popen_kwargs = dict(
-                shell=True, stdin=slave_fd, stdout=slave_fd,
-                stderr=slave_fd, text=True, close_fds=True,
-                start_new_session=True,
-            )
-            if shell_path:
-                popen_kwargs["executable"] = shell_path
-
-            _process = subprocess.Popen(stripped_command, **popen_kwargs)
-            os.close(slave_fd)
-            slave_fd = None
-
-            output_thread = threading.Thread(
-                target=_read_output, args=(master_fd, output), daemon=True)
-            output_thread.start()
+                output.append(data)
             success = _process.wait() == 0
-            output_thread.join()
         except KeyboardInterrupt:
-            # Do not turn cancellation into an ordinary tool result: doing so
-            # executes the remaining queued commands before feedback.
-            try:
-                terminate_process()
-                if _process is not None:
-                    try:
-                        _process.wait(timeout=0.3)
-                    except subprocess.TimeoutExpired:
-                        pass
-                    finally:
-                        # The shell may have exited while a descendant still
-                        # owns the PTY. Kill the entire owned group in that case.
-                        try:
-                            os.killpg(_process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                    _process.wait(timeout=0.3)
-                if output_thread is not None:
-                    output_thread.join(timeout=0.5)
-            except Exception:
-                # Cleanup is best-effort, but cancellation must never become
-                # a normal tool result that resumes the command queue.
-                pass
+            # Keep cancellation distinct from failure so the command queue
+            # is skipped and control returns to the feedback prompt.
+            if _process is not None:
+                try:
+                    print("Terminating process...", file=_get_tty())
+                    _stop_process_tree(_process)
+                except Exception:
+                    pass
             raise
         finally:
             _process = None

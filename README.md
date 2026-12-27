@@ -54,7 +54,16 @@ from the harness, not from model-written status text, and goes to `/dev/tty`
 (or stderr when no terminal is available), leaving stdout and model-visible
 tool results unchanged.
 
-Shell commands use their exit status, including silent nonzero exits. Explicit
+Shell commands run without keyboard input; supply input explicitly with a pipe,
+redirection, or heredoc. The runner defaults common pager settings to `cat`.
+If a subprocess switches the output terminal to noncanonical input mode
+(as many pagers and fullscreen apps do to read individual keystrokes), the
+runner stops it and returns retry guidance. Command text and printed output
+are not used for detection. Prefer `git --no-pager diff`, `cat` or `head` for
+file output, and the program's batch or non-interactive mode. Programs that
+wait for input without changing the terminal mode may not be detected.
+
+Shell commands normally use their exit status, including silent nonzero exits. Explicit
 tool failures, planning-mode blocks, and partial find-and-replace failures also
 show a cross. Legacy tools without explicit outcome metadata use their error
 message conventions; a check means the tool completed without a reported
