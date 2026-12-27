@@ -96,14 +96,26 @@ class CommandDisplayFilter:
         self._state = "line_start"
         self._pending = ""
         self._hide = False
+        self._description = ""
 
     @property
     def writing(self):
         return self._state in {"header", "after_header", "payload"}
 
-    def _header(self, line):
+    @staticmethod
+    def _describe_header(line):
         match = _COMMAND_LINE_RE.fullmatch(line)
-        self._hide = bool(match and _split_description(match.group(2))[0])
+        return _split_description(match.group(2))[0] if match else ""
+
+    @property
+    def writing_description(self):
+        if self._state == "header":
+            return self._describe_header(self._pending)
+        return self._description if self.writing else ""
+
+    def _header(self, line):
+        self._description = self._describe_header(line)
+        self._hide = bool(self._description)
         return "" if self._hide else line
 
     def feed(self, chunk):

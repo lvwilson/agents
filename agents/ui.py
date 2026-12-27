@@ -569,6 +569,18 @@ def create_spinner(message="  ◌  Waiting for response…"):
     return console.status(message, spinner="dots", spinner_style="bright_cyan")
 
 
+def create_writing_spinner(description):
+    """Create a writing indicator with the action before the animated dots."""
+    if not description:
+        return create_spinner("  ◌  Writing command…")
+    line = Table.grid(padding=(0, 1))
+    line.add_row(
+        Text(f"  {description} — Writing command…"),
+        Spinner("dots", style="bright_cyan"),
+    )
+    return Live(line, console=_get_console(), refresh_per_second=12, transient=True)
+
+
 # ── Stream handler (decouples backends from Rich) ────────────────────
 
 from .llm_backend import StreamHandler
@@ -586,7 +598,7 @@ class RichStreamHandler(StreamHandler):
     def __init__(self, *, show_commands=False):
         super().__init__()
         self._spinner = None
-        self._writing_command = False
+        self._writing_label = None
         self._show_commands = show_commands
         self._command_display = CommandDisplayFilter()
 
@@ -605,22 +617,24 @@ class RichStreamHandler(StreamHandler):
     def on_stream_start(self) -> None:
         super().on_stream_start()
         self._command_display = CommandDisplayFilter()
-        self._writing_command = False
+        self._writing_label = None
         self._start_spinner()
 
     def on_stream_token(self, token: str) -> None:
         super().on_stream_token(token)
         visible = self._command_display.feed(token)
-        writing = self._command_display.writing
-        if not writing or not self._writing_command:
+        label = (self._command_display.writing_description
+                 if self._command_display.writing else None)
+        if label is None or label != self._writing_label:
             self._stop_spinner()
         if self._show_commands:
             visible = token
         if visible:
             safe_console_print(visible, style="stream", end="")
-        if writing and not self._writing_command:
-            self._start_spinner("  ◌  Writing command…")
-        self._writing_command = writing
+        if label is not None and self._spinner is None:
+            self._spinner = create_writing_spinner(label)
+            self._spinner.start()
+        self._writing_label = label
 
     def on_stream_end(self) -> None:
         self._stop_spinner()
@@ -629,7 +643,7 @@ class RichStreamHandler(StreamHandler):
             if remaining:
                 safe_console_print(remaining, style="stream", end="")
         self._command_display = CommandDisplayFilter()
-        self._writing_command = False
+        self._writing_label = None
 
     # ── Reasoning token streaming ────────────────────────────────────
 

@@ -48,12 +48,13 @@ def test_writing_spinner_tracks_stream_without_changing_buffer(show_commands):
         FENCE[2:],
         "\nDone.",
     ]
-    with mock.patch.object(ui, "create_spinner", side_effect=[waiting, writing]) as create, \
+    with mock.patch.object(ui, "create_spinner", return_value=waiting), \
+         mock.patch.object(ui, "create_writing_spinner", return_value=writing) as create, \
          mock.patch.object(ui, "safe_console_print") as render:
         handler.on_stream_start()
         for chunk in chunks[:-2]:
             handler.on_stream_token(chunk)
-        create.assert_called_with("  ◌  Writing command…")
+        create.assert_called_once_with("Save notes")
         writing.start.assert_called_once()
         writing.stop.assert_not_called()
         handler.on_stream_token(chunks[-2])
@@ -65,6 +66,37 @@ def test_writing_spinner_tracks_stream_without_changing_buffer(show_commands):
     assert handler.get_buffered_text() == raw
     visible = "".join(call.args[0] for call in render.call_args_list)
     assert visible == (raw if show_commands else "Planning\nDone.")
+
+
+def test_writing_label_appears_before_the_header_and_payload_finish():
+    handler = ui.RichStreamHandler()
+    fallback, described = mock.Mock(), mock.Mock()
+    with mock.patch.object(ui, "create_spinner"), \
+         mock.patch.object(ui, "create_writing_spinner",
+                           side_effect=[fallback, described]) as create:
+        handler.on_stream_start()
+        handler.on_stream_token('Command: write_file --description "Save')
+        create.assert_called_once_with("")
+        handler.on_stream_token(' notes"')
+        create.assert_called_with("Save notes")
+        fallback.stop.assert_called_once()
+        described.start.assert_called_once()
+        handler.on_stream_token(' file.txt\\n' + FENCE + 'text\\npayload')
+        assert create.call_count == 2
+        described.stop.assert_not_called()
+        handler.on_stream_end()
+        described.stop.assert_called_once()
+
+
+def test_writing_indicator_renders_literal_description_before_dots():
+    terminal = io.StringIO()
+    console = Console(file=terminal, color_system=None)
+    with mock.patch.object(ui, "_get_console", return_value=console):
+        indicator = ui.create_writing_spinner("Save [notes]")
+        console.print(indicator.renderable)
+    label, dots = terminal.getvalue().strip().rsplit(" ", 1)
+    assert label == "Save [notes] — Writing command…"
+    assert len(dots) == 1 and "\u2800" < dots <= "\u28ff"
 
 
 def test_interrupted_payload_is_not_flushed_into_terminal():
