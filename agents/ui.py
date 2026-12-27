@@ -320,17 +320,27 @@ _command_status_live = None
 _command_output_ends_line = True
 
 
-def print_command_status(label, success=None):
-    """Show a running command spinner, replaced by the command outcome."""
-    global _command_status_live, _command_output_ends_line
+def _command_status_row(label, success):
+    """Render the same execution feedback for single and queued commands."""
     line = Text(f"  → {label}", style="info")
     if success is None:
-        _command_output_ends_line = True
         line.append(" ")
         pending = Table.grid(padding=0)
         pending.add_row(line, Spinner("dots", style="info"))
+        return pending
+    line.append(" ✓" if success else " ✗",
+                style="success" if success else "error")
+    return line
+
+
+def print_command_status(label, success=None):
+    """Show a running command spinner, replaced by the command outcome."""
+    global _command_status_live, _command_output_ends_line
+    row = _command_status_row(label, success)
+    if success is None:
+        _command_output_ends_line = True
         _command_status_live = Live(
-            pending, console=_get_console(), auto_refresh=True,
+            row, console=_get_console(), auto_refresh=True,
             refresh_per_second=12,
             redirect_stdout=False, redirect_stderr=False,
         )
@@ -341,16 +351,14 @@ def print_command_status(label, success=None):
         _command_status_live.console.file.flush()
         return
 
-    line.append(" ✓" if success else " ✗",
-                style="success" if success else "error")
     live, _command_status_live = _command_status_live, None
     if live is None:
-        _get_console().print(line)
+        _get_console().print(row)
     else:
         try:
             if not _command_output_ends_line:
                 live.console.print()
-            live.update(line)
+            live.update(row)
         finally:
             live.stop()
             if not live.console.is_terminal:
@@ -363,16 +371,17 @@ _active_command_batch = ContextVar("active_command_batch", default=None)
 
 def _command_rows(rows):
     """Render labels literally; color and symbols distinguish lifecycle states."""
+    outcomes = {"running": None, "success": True, "failed": False}
     styles = {
         "queued": ("◇", "dim", " — Queued"),
         "writing": ("", "bright_cyan", " — Writing command…"),
-        "running": ("", "bright_yellow", " — Running…"),
-        "success": ("✓", "bright_green", ""),
-        "failed": ("✗", "bright_red", ""),
         "skipped": ("–", "dim", " — Not run"),
     }
     renderables = []
     for label, state in rows:
+        if state in outcomes:
+            renderables.append(_command_status_row(label, outcomes[state]))
+            continue
         icon, style, suffix = styles[state]
         line = Text(f"  {icon + ' ' if icon else ''}{label}{suffix}", style=style)
         renderables.append(Spinner("dots", text=line, style=style) if not icon else line)

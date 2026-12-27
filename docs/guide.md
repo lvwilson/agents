@@ -15,9 +15,10 @@ The core loop is deliberately minimal: **generate → parse → execute → feed
    For example, `Command: read_file --description "Read project settings" pyproject.toml`.
    The short description labels the command while it runs and when it completes; it is not passed to the tool.
    In the default compact terminal view, commands stay visible as a queue while the
-   agent writes them. During batch execution, the active row turns yellow, successful
-   commands get a green ✓, and failed commands get a red ✗. If execution is interrupted,
-   any remaining rows are marked “Not run.”
+   agent writes them. During batch execution, each command uses the same blue arrow
+   and label as a single command, with a spinner on the right that becomes a green ✓
+   on success or a red ✗ on failure. If execution is interrupted, commands that
+   never started are marked “Not run.”
    Described commands show their labels instead of raw directives, payloads, or live
    shell output. Commands without a description still show their details. Pass
    `agent --show-commands "your task"` to use the verbose command display.

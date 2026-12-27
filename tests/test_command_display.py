@@ -174,7 +174,8 @@ def test_live_preview_keeps_written_commands_visible_while_next_is_written():
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_live_batch_updates_duplicate_labels_and_keeps_real_outcomes(interrupted):
     terminal = io.StringIO()
-    console = Console(file=terminal, force_terminal=True, color_system="standard")
+    console = Console(file=terminal, force_terminal=True, color_system="standard",
+                      theme=ui.agent_theme)
     text = (
         'Command: write_file --description "Same label" one\n'
         'Command: write_file --description "Same label" two\n'
@@ -216,9 +217,14 @@ def test_live_batch_updates_duplicate_labels_and_keeps_real_outcomes(interrupted
         ("Third item", "skipped" if interrupted else "success"),
     ]
     shown = terminal.getvalue()
-    assert "\x1b[93m  Same label — Running…" in shown
-    assert "\x1b[92m  ✓ Same label" in shown
-    assert "\x1b[91m  ✗ Same label" in shown
+    blue_label = "\x1b[94m  → Same label"
+    assert f"{blue_label} \x1b[0m\x1b[94m" in shown
+    assert f"{blue_label}\x1b[0m\x1b[92m ✓" in shown
+    assert f"{blue_label}\x1b[0m\x1b[91m ✗" in shown
+    if interrupted:
+        assert "Third item — Not run" in shown
+    else:
+        assert "\x1b[94m  → Third item\x1b[0m\x1b[92m ✓" in shown
     assert "first output" not in shown
     assert not display.live.is_started
     assert ui._active_command_batch.get() is None
