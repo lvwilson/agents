@@ -139,6 +139,21 @@ def test_hosted_replay_is_automatic_and_uses_provider_field(cls, model, field):
     assert b.last_reasoning_context == {}
 
 
+@pytest.mark.parametrize("same_model", [True, False])
+def test_cerebras_prefers_model_scoped_replay_over_legacy_reasoning(same_model):
+    model = "qwen-3.8-27b"
+    b = backend(CerebrasBackend, model, preserve=True)
+    native = reasoning(model if same_model else "different", "reasoning")
+    turn = message("assistant", "answer", native)
+    turn["reasoning"] = "legacy thinking"
+    b._client.chat.completions.create.return_value = stream(thought=None)
+    b.generate_response("sys", [turn])
+    assert b._client.chat.completions.create.call_args.kwargs["messages"][1] == {
+        "role": "assistant", "content": "answer",
+        **({"reasoning": "private"} if same_model else {}),
+    }
+
+
 @pytest.mark.parametrize(
     "change",
     [{"model": "different"}, {"format": "anthropic"}, {"field": "reasoning"}],

@@ -131,8 +131,23 @@ class OpenAICompatBackend(LLMBackend):
 
     # ── Message format translation ───────────────────────────────────
 
-    @staticmethod
-    def _format_messages(system_prompt: str, context: list[dict],
+    # Providers that also support unstructured reasoning on old session turns.
+    USE_ASSISTANT_REASONING_EXTRAS = False
+
+    def _assistant_extras(self, message: dict) -> dict:
+        """Provider-specific extra fields for assistant messages.
+
+        The shared base sends only ``{"role", "content"}`` for every
+        message — plain OpenAI-compatible servers (including local
+        llama.cpp endpoints) reject or mishandle unknown fields, so the
+        default adds nothing.  A subclass overrides this to attach
+        API-specific fields to assistant turns, e.g. Cerebras'
+        ``reasoning`` field which preserves the model's own historical
+        thinking across multi-turn calls.
+        """
+        return {}
+
+    def _format_messages(self, system_prompt: str, context: list[dict],
                          reasoning_field: str | None = None,
                          model: str | None = None) -> list[dict]:
         """Convert internal message format to OpenAI chat-completions input.
@@ -181,8 +196,11 @@ class OpenAICompatBackend(LLMBackend):
                 content = _to_content(parts)
                 if content or role == "system":
                     message = {"role": role, "content": content}
-                    native = msg.get("reasoning_context") or {}
+                    native = msg.get("reasoning_context")
+                    if role == "assistant" and not native:
+                        message.update(self._assistant_extras(msg))
                     if (role == "assistant" and reasoning_field
+                            and isinstance(native, dict)
                             and native.get("format") == "chat_completions"
                             and native.get("model") == model
                             and native.get("field") == reasoning_field
@@ -308,7 +326,8 @@ class OpenAICompatBackend(LLMBackend):
                     or getattr(delta, "reasoning_content", None)
                 )
                 if reasoning:
-                    collected_reasoning.append(reasoning)
+                    if field or self.USE_ASSISTANT_REASONING_EXTRAS:
+                        collected_reasoning.append(reasoning)
                     if not reasoning_started:
                         sh.on_stream_reasoning_start()
                         reasoning_started = True
@@ -324,6 +343,11 @@ class OpenAICompatBackend(LLMBackend):
 
             if reasoning_started:
                 sh.on_stream_reasoning_end()
+
+            # Cerebras uses the provider-specific assistant extras on normal
+            # stream exhaustion; generic replay below requires a finish marker.
+            if self.USE_ASSISTANT_REASONING_EXTRAS and collected_text:
+                self.last_reasoning = "".join(collected_reasoning)
 
             for slot in tool_calls.values():
                 self._pending_tool_calls.append((
@@ -382,6 +406,7 @@ class OpenAICompatBackend(LLMBackend):
 
     def generate_response(self, system_prompt: str, context: list[dict]) -> str:
         self.last_reasoning_context = {}
+        self.last_reasoning = ""
         text, usage = self._get_response(system_prompt, context)
 
         self._emit_tool_calls()
