@@ -612,7 +612,7 @@ NO_OUTPUT_REMINDER = (
     "2. To intentionally finish the task, respond with the explicit "
     "end_session command as the ONLY command in that response, with "
     "the completion note in the 5-backtick payload block:\n"
-    "Command: end_session\n"
+    'Command: end_session --description "Finish the session"\n'
     f"`````\n"
     "Completion: <description of what you accomplished>\n"
     "Success: True or False\n"
@@ -829,7 +829,7 @@ PLANNING_MODE_DIRECTIVE = (
     "is finished only after the approved plan has been executed.\n"
     "5. When your plan is ready, ask to continue by issuing exactly "
     "this single command as the last line of your response:\n"
-    "Command: request_approval\n"
+    'Command: request_approval --description "Request plan approval"\n'
     "The user then reads your plan in the terminal and either approves "
     "it (planning mode turns off; execute the approved plan) or sends "
     "feedback back (revise the plan and ask for approval again).\n"
@@ -942,6 +942,22 @@ TASK_HEADER = "=== Task ==="
 #: Header line identifying a tool-results user message.
 TOOL_RESULTS_HEADER = "=== Tool Results ==="
 
+# Older custom and saved prompts may predate command descriptions.
+_COMMAND_DESCRIPTION_GUIDANCE = (
+    'For every Command: line, put --description "Short action" immediately '
+    'after the command name, before tool arguments.\n'
+    'Use a brief, accurate action phrase (about 3–8 words), without embedded '
+    'double quotes or secrets. The execution display uses it as the command '
+    'label; it is not passed to the tool.'
+)
+
+
+def _with_command_description_guidance(prompt):
+    if _COMMAND_DESCRIPTION_GUIDANCE in prompt:
+        return prompt
+    return prompt + "\n\n" + _COMMAND_DESCRIPTION_GUIDANCE
+
+
 #: Example opening turn appended to the first user message of every new
 #: session.  Written exactly as the agent would write it, it acts as a
 #: few-shot anchor: before planning, explore the directory structure.
@@ -957,7 +973,7 @@ EXAMPLE_FIRST_RESPONSE = (
     "should explore the directory structure to understand what I am "
     "working with.\n"
     "\n"
-    'Command: run_console_command "tree -L 2"'
+    'Command: run_console_command --description "Inspect project structure" "tree -L 2"'
 )
 
 
@@ -1451,7 +1467,10 @@ class Agent:
         # can retry; only give up after several consecutive blanks.
         self.client.last_reasoning_context = {}
         try:
-            response = self.client.generate_response(self.system_prompt, self.context)
+            prompt = self.system_prompt
+            if not free_form:
+                prompt = _with_command_description_guidance(prompt)
+            response = self.client.generate_response(prompt, self.context)
         except EmptyResponseError:
             self._empty_response_count += 1
             if self._empty_response_count >= 3:

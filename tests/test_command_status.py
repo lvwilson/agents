@@ -356,3 +356,86 @@ def test_queued_command_feedback_is_rendered_and_flushed_before_execution(nested
                 parent.stop()
     assert executed == names
     assert ui._command_status_live is None
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_described_commands_display_labels_and_preserve_arguments(terminal):
+    output = io.StringIO()
+    console = Console(file=output, force_terminal=terminal, color_system=None,
+                      theme=ui.agent_theme)
+    read_labels = []
+
+    def read_file(path):
+        if terminal:
+            pending = ui._command_status_live.get_renderable()
+            read_labels.append(pending.columns[0]._cells[0].plain)
+        return path
+
+    content = (
+        'Command: read_file --description "Read [draft] file" "draft file.txt"\n'
+        'Command: read_file --description "Read final file" final.txt\n'
+        'Command: write_file --description "Replace the draft" draft.txt'
+    )
+    with mock.patch.object(ui, "_get_console", return_value=console), \
+         mock.patch.object(functions, "read_file", side_effect=read_file) as read, \
+         mock.patch.object(functions, "write_file") as write:
+        result = parser.process_content(parser.filter_content(content),
+                                        on_command_status=ui.print_command_status)
+    assert result == ("draft file.txt\nfinal.txt\n", [])
+    assert read.call_args_list == [mock.call("draft file.txt"), mock.call("final.txt")]
+    write.assert_not_called()
+    if terminal:
+        assert read_labels == ["  → Read [draft] file ", "  → Read final file "]
+        assert "Read [draft] file ✓" in output.getvalue()
+        assert "Read final file ✓" in output.getvalue()
+    else:
+        assert output.getvalue() == "  → Read [draft] file ✓\n  → Read final file ✓\n"
+
+
+def test_description_preserves_shell_text_and_payload():
+    script = '''"printf '%s' 'a b'"'''
+    fence = "`" * 5
+    content = (
+        f'Command: run_console_command --description "Print a value" {script}\n'
+        f'Command: write_file --description "Save a value" "file name"\n'
+        f'{fence}text\nvalue\n{fence}'
+    )
+    with mock.patch.object(functions, "run_console_command", return_value="a b") as shell, \
+         mock.patch.object(functions, "write_file", return_value="saved") as write:
+        result, events = execute(content)
+    shell.assert_called_once_with(script)
+    write.assert_called_once_with("file name", "value\n")
+    assert result == ("a b\nsaved\n", [])
+    assert events == [("Print a value", None), ("Print a value", True),
+                      ("Save a value", None), ("Save a value", True)]
+
+
+def test_described_wrapper_is_still_blocked_and_reports_failure():
+    with mock.patch.object(functions, "write_file") as write:
+        result, events = execute(
+            'Command: deep_read --description "Replace a file" write_file x',
+            blocked_commands={"write_file"},
+        )
+    write.assert_not_called()
+    assert "[BLOCKED:" in result[0]
+    assert events == [("Replace a file", None), ("Replace a file", False)]
+
+
+def test_described_end_session_is_still_a_sentinel():
+    assert execute('Command: end_session --description "Finish the session"') == (("End.", []), [])
+
+
+def test_description_is_bounded_for_display():
+    content = 'Command: read_file --description "\x1b' + 'x' * 200 + '" file.txt'
+    with mock.patch.object(functions, "read_file", return_value="contents") as read:
+        _, events = execute(content)
+    read.assert_called_once_with("file.txt")
+    assert events == [("x" * 99 + "…", None), ("x" * 99 + "…", True)]
+
+
+def test_description_only_command_with_crlf():
+    with mock.patch.object(functions, "browse_read", return_value="page") as browse:
+        result, events = execute('Command: browse_read --description "Read current page"\r\n')
+    browse.assert_called_once_with()
+    assert result == ("page\n", [])
+    assert events == [("Read current page", None), ("Read current page", True)]

@@ -213,3 +213,10 @@ def test_done_items_supply_phase_data_when_completed_output_is_unavailable():
     assert [item["phase"] for item in backend.last_reasoning_context["data"]] == [
         "commentary", "final_answer",
     ]
+
+
+def test_description_does_not_change_cross_phase_command_identity():
+    first = 'Command: read_file --description "Read draft" draft.txt'
+    second = 'Command: read_file --description "Inspect draft" draft.txt'
+    result = texts(message(first), message(second, "final_answer"))
+    assert result == first

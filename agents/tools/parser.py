@@ -67,12 +67,27 @@ def process_slice(content):
         return None, None, None, None
 
 
-CommandInfo = namedtuple('CommandInfo', ['command', 'arguments', 'backtick_content'])
+CommandInfo = namedtuple("CommandInfo", ["command", "arguments", "backtick_content", "description"])
+
+_DESCRIPTION_RE = re.compile(r'^--description[ \t]+"([^"\r\n]*)"(?:[ \t]+|\r?$)')
+
+
+def _split_description(arguments):
+    """Remove the leading harness-only argument without re-tokenizing tool arguments."""
+    match = _DESCRIPTION_RE.match(arguments)
+    if not match:
+        return "", arguments
+    description = " ".join(match.group(1).split())
+    description = "".join(char for char in description if char.isprintable())
+    if len(description) > 100:
+        description = description[:99] + "…"
+    return description, arguments[match.end():]
 
 
 def deduplicate_phase_commands(messages):
     """Flatten Responses assistant messages, removing cross-phase command echoes.
 
+    Descriptions are display metadata, not part of command identity.
     Only identical name/arguments/raw-payload triples in different explicit
     phases of this response are suppressed. Prose and repeats within one phase
     are retained; callers must not reuse state across responses. Original
@@ -96,8 +111,9 @@ def deduplicate_phase_commands(messages):
             payload = payload_re.match(text, match.end())
             end = payload.end() if payload else match.end()
             cursor = end
+            _, arguments = _split_description(match.group(2))
             key = (
-                match.group(1).lower(), match.group(2),
+                match.group(1).lower(), arguments,
                 payload.group(0) if payload else None,
             )
             if phase in {"commentary", "final_answer"}:
@@ -186,10 +202,8 @@ def filter_content(content):
     """Cut output at the final read command or first non-read command after a read command."""
     read_command_encountered = False
     command, arguments, backtick_content, remaining_content = process_slice(content)
-    if command:
-        command = CommandInfo(command, arguments, backtick_content)
-        if command.command in STACKABLE_READ_COMMANDS:  # FIX: was `command == 'read_file'`
-            read_command_encountered = True
+    if command in STACKABLE_READ_COMMANDS:
+        read_command_encountered = True
     previous_remaining_content = remaining_content
     while command:
         command, arguments, backtick_content, remaining_content = process_slice(remaining_content)
@@ -213,8 +227,9 @@ def process_content(content, blocked_commands=None, on_command_status=None):
 
     Args:
         content: The raw LLM output text.
-        on_command_status: Optional callback(name, success). ``None`` means
-            starting; True/False means complete/failed. Never changes tool output.
+        on_command_status: Optional callback(label, success), where label is the
+            description or, if omitted, the command name. ``None`` means starting;
+            True/False means complete/failed. Never changes tool output.
         blocked_commands: Optional iterable of command names to reject.
             Blocked commands — including one wrapped in ``deep_read`` —
             return a BLOCKED notice instead of executing.  Used by
@@ -227,12 +242,10 @@ def process_content(content, blocked_commands=None, on_command_status=None):
     """
     commands = []
     command, arguments, backtick_content, remaining_content = process_slice(content)
-    if command:
-        commands.append(CommandInfo(command, arguments, backtick_content))
     while command:
+        description, arguments = _split_description(arguments)
+        commands.append(CommandInfo(command, arguments, backtick_content, description))
         command, arguments, backtick_content, remaining_content = process_slice(remaining_content)
-        if command:
-            commands.append(CommandInfo(command, arguments, backtick_content))
 
     response = ""
     image_data_tuple_array = []
@@ -255,23 +268,24 @@ def process_content(content, blocked_commands=None, on_command_status=None):
         return "End.", []
 
     for command in commands:
-        _notify_command_status(on_command_status, command.command, None)
+        label = command.description or command.command
+        _notify_command_status(on_command_status, label, None)
         try:
             text, images, success = _process_command(command, blocked_commands)
         except BaseException:
-            _notify_command_status(on_command_status, command.command, False)
+            _notify_command_status(on_command_status, label, False)
             raise
-        _notify_command_status(on_command_status, command.command, success)
+        _notify_command_status(on_command_status, label, success)
         response += text
         image_data_tuple_array.extend(images)
     return reject_prefix + response, image_data_tuple_array
 
 
-def _notify_command_status(callback, name, success):
+def _notify_command_status(callback, label, success):
     """Display failures must never prevent execution or change its result."""
     if callback is not None:
         try:
-            callback(name, success)
+            callback(label, success)
         except Exception:
             pass
 

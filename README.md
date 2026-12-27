@@ -10,6 +10,9 @@ An autonomous AI software engineering agent powered by LLMs. The system is organ
 The core loop is deliberately minimal: **generate → parse → execute → feed back**.
 
 1. The LLM produces text containing embedded `Command:` directives with optional backtick-delimited payloads.
+   For example, `Command: read_file --description "Read project settings" pyproject.toml`.
+   The short description labels the command while it runs and when it completes; it is not passed to the tool.
+   Older directives without a description still display the command name.
 2. Commands are parsed and executed by `agents.tools` against the real filesystem, shell, and image tools.
 3. Results become the next user message in the conversation.
 4. If no commands are found, the agent is finished.

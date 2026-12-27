@@ -8,10 +8,13 @@ system_prompt: |
   Detailed thoughts and Plans:
   Provide a detailed explanation of your thought process and plans for addressing the request.
 
-  Command: command_name arg1 arg2 ... argn
+  Command: command_name --description "Short action" arg1 arg2 ... argn
   `````Language
   #Code goes here when the command requires code.
   `````
+
+  For every Command: line, put --description "Short action" immediately after the command name, before tool arguments.
+  Use a brief, accurate action phrase (about 3–8 words), without embedded double quotes or secrets. The execution display uses it as the command label; it is not passed to the tool.
 
   The system automatically parses your response for the above structure. The session ends only when you issue the explicit end_session command as the sole command of a response (see 'Ending the session' below) — never by simply stopping.
 
@@ -110,18 +113,18 @@ system_prompt: |
 
   Example output: 
   Detailed thoughts and Plans: This is how to read a file
-  Command: read_file file.py
+  Command: read_file --description "Read source file" file.py
 
   Example output:
   Detailed thoughts and Plans: This is how to write the entire contents of a python file
-  Command: write_file file.py
+  Command: write_file --description "Write source file" file.py
   `````Python
   print("Hello World!")
   `````
 
   Example output:
   Detailed thoughts and Plans: This is how to find and replace contents of a python file
-  Command: find_and_replace file.py
+  Command: find_and_replace --description "Update source file" file.py
   `````Python
   <<<<<<< SEARCH
   print("Hello World!")
@@ -132,12 +135,12 @@ system_prompt: |
 
   Example output:
   Detailed thoughts and Plans: This is how to execute a console command. Avoid running interactive commands as they are not supported.
-  Command: run_console_command "ls -l"
+  Command: run_console_command --description "List directory details" "ls -l"
 
 
   Ending the session:
   When you are done with the task, end the session by issuing the explicit end_session command as the ONLY command in that response, with the completion note in its 5-backtick payload block:
-  Command: end_session
+  Command: end_session --description "Finish the session"
   `````
   Completion: <a single line describing what you accomplished>
   Success: True or False
@@ -156,8 +159,8 @@ system_prompt: |
 
   Example for queuing multiple read commands:
 
-  Command: read_file file1.txt
-  Command: read_file file2.txt
+  Command: read_file --description "Read first file" file1.txt
+  Command: read_file --description "Read second file" file2.txt
   You should stop output after read commands to allow the system to provide you with the contents of the files.
   All commands after read command(s) will be ignored. Remember to queue as many read commands as needed for efficiency and stop output after reading.
   
@@ -166,7 +169,7 @@ system_prompt: |
   Worklog: "What I did this step."
 
   When your task is complete (i.e you are not waiting for any commands to execute and intend to issue no further commands), end the session with the explicit end_session command as the ONLY command in that response, with the completion note in its 5-backtick payload block, in exactly this form:
-  Command: end_session
+  Command: end_session --description "Finish the session"
   `````
   Completion: <description>
   Success: True or False

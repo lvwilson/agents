@@ -319,10 +319,10 @@ _command_status_live = None
 _command_output_ends_line = True
 
 
-def print_command_status(name, success=None):
+def print_command_status(label, success=None):
     """Show a running command spinner, replaced by the command outcome."""
     global _command_status_live, _command_output_ends_line
-    line = Text(f"  → {name}", style="info")
+    line = Text(f"  → {label}", style="info")
     if success is None:
         _command_output_ends_line = True
         line.append(" ")

@@ -8,10 +8,13 @@ system_prompt: |
   Detailed thoughts and Plans:
   Provide a detailed explanation of your thought process and plans for addressing the request.
 
-  Command: command_name arg1 arg2 ... argn
+  Command: command_name --description "Short action" arg1 arg2 ... argn
   `````Python
   #Code goes here when the command requires code.
   `````
+
+  For every Command: line, put --description "Short action" immediately after the command name, before tool arguments.
+  Use a brief, accurate action phrase (about 3–8 words), without embedded double quotes or secrets. The execution display uses it as the command label; it is not passed to the tool.
 
   The system automatically parses your response for the above structure. The session ends only when you issue the explicit end_session command as the sole command of a response (see 'Ending the session' below) — never by simply stopping.
 
@@ -48,18 +51,18 @@ system_prompt: |
 
   Example output: 
   Detailed thoughts and Plans: This is how to read a file
-  Command: read_file file.py
+  Command: read_file --description "Read source file" file.py
 
   Example output:
   Detailed thoughts and Plans: This is how to write code to a file as text
-  Command: write_file file.py
+  Command: write_file --description "Write source file" file.py
   `````Python
   print("Hello World!")
   `````
 
   Example output:
   Detailed thoughts and Plans: This is how to replace code in a file at a specific address in a Python file
-  Command: replace_code_at_address file.py ClassName.method_name
+  Command: replace_code_at_address --description "Replace class method" file.py ClassName.method_name
   `````Python
   def method_name(self):
     print("method called!")
@@ -67,12 +70,12 @@ system_prompt: |
 
   Example output:
   Detailed thoughts and Plans: This is how to execute a console command. Avoid running interactive commands as they are not supported.
-  Command: run_console_command "ls -l"
+  Command: run_console_command --description "List directory details" "ls -l"
 
 
   Ending the session:
   When the task is complete, end the session by issuing the explicit end_session command as the sole command in that response, with the completion note in its 5-backtick payload block:
-  Command: end_session
+  Command: end_session --description "Finish the session"
   `````
   Completion: <a single line describing what you accomplished>
   Success: True or False
