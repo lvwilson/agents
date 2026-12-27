@@ -13,6 +13,10 @@ from agents.tools import functions, parser
 from agents.tools.outcomes import ToolOutput
 
 
+def rendered_text(console, renderable):
+    return "".join(segment.text for segment in console.render(renderable)).rstrip("\n")
+
+
 def execute(content, **kwargs):
     events = []
     result = parser.process_content(
@@ -246,7 +250,6 @@ def test_real_shell_output_without_newline_keeps_status_separate():
 ])
 def test_command_spinner_animates_on_right_and_is_replaced(name, success, mark):
     from rich.spinner import Spinner
-    from rich.table import Table
 
     output = io.StringIO()
     console = Console(file=output, force_terminal=True, color_system=None,
@@ -257,16 +260,17 @@ def test_command_spinner_animates_on_right_and_is_replaced(name, success, mark):
         try:
             assert live.auto_refresh
             pending = live.get_renderable()
-            assert isinstance(pending, Table)
-            label = pending.columns[0]._cells[0]
-            spinner = pending.columns[1]._cells[0]
-            assert label.plain == f"  → {name} "
+            label, frame = rendered_text(console, pending).rsplit(" ", 1)
+            assert label == f"  → {name}"
+            assert "\u2800" < frame <= "\u28ff"
+            spinner = pending.spinner
             assert isinstance(spinner, Spinner)
-            assert spinner.render(1).plain != spinner.render(1.16).plain
+            time = console.get_time()
+            assert spinner.render(time).plain != spinner.render(time + 0.16).plain
             assert mark not in output.getvalue()
         finally:
             ui.print_command_status(name, success)
-        assert live.renderable.plain == f"  → {name} {mark}"
+        assert rendered_text(console, live.renderable) == f"  → {name} {mark}"
         assert live._refresh_thread is None
     assert mark in output.getvalue()
     assert ui._command_status_live is None
@@ -315,7 +319,7 @@ def test_command_interrupt_stops_spinner_and_shows_cross(name):
                 on_command_status=ui.print_command_status,
             )
     assert running[0]._refresh_thread is None
-    assert running[0].renderable.plain == f"  → {name} ✗"
+    assert rendered_text(console, running[0].renderable) == f"  → {name} ✗"
     assert ui._command_status_live is None
 
 
@@ -367,7 +371,7 @@ def test_described_commands_display_labels_and_preserve_arguments(terminal):
     def read_file(path):
         if terminal:
             pending = ui._command_status_live.get_renderable()
-            read_labels.append(pending.columns[0]._cells[0].plain)
+            read_labels.append(rendered_text(console, pending).rsplit(" ", 1)[0])
         return path
 
     content = (
@@ -384,7 +388,7 @@ def test_described_commands_display_labels_and_preserve_arguments(terminal):
     assert read.call_args_list == [mock.call("draft file.txt"), mock.call("final.txt")]
     write.assert_not_called()
     if terminal:
-        assert read_labels == ["  → Read [draft] file ", "  → Read final file "]
+        assert read_labels == ["  → Read [draft] file", "  → Read final file"]
         assert "Read [draft] file ✓" in output.getvalue()
         assert "Read final file ✓" in output.getvalue()
     else:

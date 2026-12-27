@@ -1,6 +1,7 @@
 """Compact command rendering must not change execution or model context."""
 
 import io
+import re
 from unittest import mock
 
 import pytest
@@ -88,15 +89,13 @@ def test_writing_label_appears_before_the_header_and_payload_finish():
         described.stop.assert_called_once()
 
 
-def test_writing_indicator_renders_literal_description_before_dots():
+def test_writing_indicator_renders_literal_description_with_arrow():
     terminal = io.StringIO()
     console = Console(file=terminal, color_system=None)
     with mock.patch.object(ui, "_get_console", return_value=console):
         indicator = ui.create_writing_spinner("Save [notes]")
         console.print(indicator.renderable)
-    label, dots = terminal.getvalue().strip().rsplit(" ", 1)
-    assert label == "Save [notes] — Writing command…"
-    assert len(dots) == 1 and "\u2800" < dots <= "\u28ff"
+    assert terminal.getvalue() == "  → Save [notes]\n"
 
 
 def test_interrupted_payload_is_not_flushed_into_terminal():
@@ -159,13 +158,14 @@ def test_live_preview_keeps_written_commands_visible_while_next_is_written():
                 handler.on_stream_token(char)
             preview = handler._queue_preview
             assert handler._preview_rows == [
-                ("Save [notes]", "queued"), ("Read notes", "writing"),
+                ("Save [notes]", "queued"), ("Read notes", "queued"),
             ]
         finally:
             handler.on_stream_end()
     shown = terminal.getvalue()
-    assert "◇ Save [notes] — Queued" in shown
-    assert "Read notes — Writing command…" in shown
+    assert "  → Save [notes]" in shown
+    assert "  → Read notes" in shown
+    assert "— Queued" not in shown and "— Writing command…" not in shown
     assert "hidden" not in shown and "Not a command" not in shown
     assert handler.get_buffered_text() == first + second
     assert not preview.is_started
@@ -222,7 +222,7 @@ def test_live_batch_updates_duplicate_labels_and_keeps_real_outcomes(interrupted
     assert f"{blue_label}\x1b[0m\x1b[92m ✓" in shown
     assert f"{blue_label}\x1b[0m\x1b[91m ✗" in shown
     if interrupted:
-        assert "Third item — Not run" in shown
+        assert "  → Third item — Not run" in re.sub(r"\x1b\[[0-9;]*m", "", shown)
     else:
         assert "\x1b[94m  → Third item\x1b[0m\x1b[92m ✓" in shown
     assert "first output" not in shown
@@ -255,3 +255,59 @@ def test_execution_queue_reports_rejected_completion_but_not_clipped_commands():
     assert "\x1b[94m  → Finish\x1b[0m\x1b[91m ✗" in terminal.getvalue()
     assert execute.call_count == 2
     assert result == parser.END_SESSION_REJECTED_NOTICE + "\n" + "ok\nok\n"
+
+
+@pytest.mark.parametrize("labels", [("Check files",), ("Check files", "Read notes")])
+def test_preview_stays_live_through_dispatch(labels):
+    terminal = io.StringIO()
+    console = Console(file=terminal, force_terminal=True, color_system=None)
+    handler = ui.RichStreamHandler()
+    text = "\n".join(f'Command: read_file --description "{label}" file' for label in labels)
+
+    def execute(command, blocked):
+        assert display.live is preview and preview.is_started
+        assert not preview.transient
+        return "ok\n", [], True
+
+    with mock.patch.object(ui, "_get_console", return_value=console), \
+         mock.patch.object(parser, "_process_command", side_effect=execute):
+        with ui.CommandBatchDisplay() as display:
+            handler.on_stream_start()
+            handler.on_stream_token(text)
+            preview = handler._queue_preview
+            handler.on_stream_end()
+            assert display.live is preview and preview.is_started
+            parser.process_content(text, on_command_queue=display.queue,
+                                   on_command_status=display.status)
+    assert not preview.is_started
+    assert display.rows == [(label, "success") for label in labels]
+    for label in labels:
+        assert f"  → {label} ✓" in terminal.getvalue()
+
+
+def test_narrow_command_label_does_not_shift_when_status_appears():
+    output = io.StringIO()
+    console = Console(file=output, width=21, force_terminal=True, color_system=None)
+    for state in ("writing", "queued", "running", "success", "failed"):
+        console.print(ui._CommandRow("Read 日本語 notes with a long title", state))
+    writing, queued, running, success, failed = output.getvalue().splitlines()
+    assert writing == queued
+    assert queued.startswith("  → ") and queued.endswith("…")
+    assert running[:-2] == success[:-2] == failed[:-2] == queued
+    assert "\u2800" < running[-1] <= "\u28ff"
+    assert success.endswith(" ✓") and failed.endswith(" ✗")
+
+
+def test_abandoned_stream_preview_is_cleared_without_outcome():
+    terminal = io.StringIO()
+    console = Console(file=terminal, force_terminal=True, color_system=None)
+    handler = ui.RichStreamHandler()
+    with mock.patch.object(ui, "_get_console", return_value=console):
+        with ui.CommandBatchDisplay():
+            handler.on_stream_start()
+            handler.on_stream_token('Command: read_file --description "Read notes" file')
+            preview = handler._queue_preview
+            handler.on_stream_end()
+            assert preview.is_started
+    assert not preview.is_started
+    assert "Not run" not in terminal.getvalue()

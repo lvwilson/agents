@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from rich.console import Console, Group
 from rich.live import Live
 from rich.spinner import Spinner
-from rich.table import Table
 from rich.text import Text
 from rich.panel import Panel
 from rich.rule import Rule
@@ -320,17 +319,37 @@ _command_status_live = None
 _command_output_ends_line = True
 
 
+class _CommandRow:
+    """Keep the arrow and label anchored while the trailing status changes."""
+
+    def __init__(self, label, state):
+        self.label = label
+        self.state = state
+        self.spinner = Spinner("dots", style="info") if state == "running" else None
+
+    def __rich_console__(self, console, options):
+        line = Text(f"  → {self.label}", style="info")
+        suffix, style = {
+            "success": (" ✓", "success"),
+            "failed": (" ✗", "error"),
+            "skipped": (" — Not run", "dim"),
+        }.get(self.state, ("", ""))
+        if console.is_terminal:
+            # Reserve the spinner/outcome cells even on a pending row so
+            # narrow terminals truncate the label at the same position.
+            line.truncate(max(0, options.max_width - max(2, len(suffix))),
+                          overflow="ellipsis")
+        if self.spinner is not None:
+            line.append(" ")
+            line.append_text(self.spinner.render(console.get_time()))
+        elif suffix:
+            line.append(suffix, style=style)
+        yield line
+
+
 def _command_status_row(label, success):
-    """Render the same execution feedback for single and queued commands."""
-    line = Text(f"  → {label}", style="info")
-    if success is None:
-        line.append(" ")
-        pending = Table.grid(padding=0)
-        pending.add_row(line, Spinner("dots", style="info"))
-        return pending
-    line.append(" ✓" if success else " ✗",
-                style="success" if success else "error")
-    return line
+    return _CommandRow(label, "running" if success is None else
+                       "success" if success else "failed")
 
 
 def print_command_status(label, success=None):
@@ -370,22 +389,7 @@ _active_command_batch = ContextVar("active_command_batch", default=None)
 
 
 def _command_rows(rows):
-    """Render labels literally; color and symbols distinguish lifecycle states."""
-    outcomes = {"running": None, "success": True, "failed": False}
-    styles = {
-        "queued": ("◇", "dim", " — Queued"),
-        "writing": ("", "bright_cyan", " — Writing command…"),
-        "skipped": ("–", "dim", " — Not run"),
-    }
-    renderables = []
-    for label, state in rows:
-        if state in outcomes:
-            renderables.append(_command_status_row(label, outcomes[state]))
-            continue
-        icon, style, suffix = styles[state]
-        line = Text(f"  {icon + ' ' if icon else ''}{label}{suffix}", style=style)
-        renderables.append(Spinner("dots", text=line, style=style) if not icon else line)
-    return Group(*renderables)
+    return Group(*(_CommandRow(label, state) for label, state in rows))
 
 
 class CommandBatchDisplay:
@@ -400,18 +404,30 @@ class CommandBatchDisplay:
         self._token = None
 
     def __enter__(self):
+        self._token = _active_command_batch.set(self)
         return self
 
+    def discard_preview(self):
+        if self.live is not None and not self.rows:
+            self.live.stop()
+            self.live = None
+
     def queue(self, labels):
-        if not self.enabled or len(labels) < 2:
+        if not self.enabled:
             return
         self.rows = [(label, "queued") for label in labels]
-        self.live = Live(_command_rows(self.rows), console=_get_console(),
-                         refresh_per_second=12, redirect_stdout=False,
-                         redirect_stderr=False)
-        self.live.start()
-        self._token = _active_command_batch.set(self)
-        self.live.refresh()
+        renderable = _command_rows(self.rows)
+        if self.live is None:
+            self.live = Live(renderable, console=_get_console(),
+                             refresh_per_second=12, redirect_stdout=False,
+                             redirect_stderr=False)
+            self.live.start()
+            self.live.refresh()
+        else:
+            # The parser is authoritative (e.g. clipping and end_session).
+            # Reuse the preview instead of clearing and drawing a new live area.
+            self.live.transient = False
+            self.live.update(renderable, refresh=True)
 
     def status(self, label, success):
         if self.live is None:
@@ -427,8 +443,9 @@ class CommandBatchDisplay:
         self.live.update(_command_rows(self.rows), refresh=True)
         self.live.console.file.flush()
 
-    def __exit__(self, *exc):
-        if self.live is None:
+    def close(self):
+        self.discard_preview()
+        if self.live is None or not self.live.is_started:
             return
         try:
             self.rows = [(label, "skipped" if state == "queued" else
@@ -436,14 +453,24 @@ class CommandBatchDisplay:
                          for label, state in self.rows]
             self.live.update(_command_rows(self.rows))
         finally:
-            if self._token is not None:
-                _active_command_batch.reset(self._token)
             self.live.stop()
+
+    def __exit__(self, *exc):
+        try:
+            self.close()
+        finally:
+            _active_command_batch.reset(self._token)
 
 
 def _print_command_output(data):
     """Print shell output above a live command line; report if handled."""
     global _command_output_ends_line
+    batch = _active_command_batch.get()
+    if batch is not None and batch.live is not None and batch.rows and batch.live.is_started:
+        batch.live.console.print(Text(data), end="", soft_wrap=True)
+        if data:
+            batch.output_ends_line = data.endswith(("\n", "\r"))
+        return True
     if _command_status_live is None:
         return False
     _get_console().print(Text(data), end="", soft_wrap=True)
@@ -655,15 +682,11 @@ def create_spinner(message="  ◌  Waiting for response…"):
 
 
 def create_writing_spinner(description):
-    """Create a writing indicator with the action before the animated dots."""
+    """Show the stable command row once the description is available."""
     if not description:
         return create_spinner("  ◌  Writing command…")
-    line = Table.grid(padding=(0, 1))
-    line.add_row(
-        Text(f"  {description} — Writing command…"),
-        Spinner("dots", style="bright_cyan"),
-    )
-    return Live(line, console=_get_console(), refresh_per_second=12, transient=True)
+    return Live(_CommandRow(description, "writing"), console=_get_console(),
+                refresh_per_second=12, transient=True)
 
 
 # ── Stream handler (decouples backends from Rich) ────────────────────
@@ -710,6 +733,9 @@ class RichStreamHandler(StreamHandler):
 
     def on_stream_start(self) -> None:
         super().on_stream_start()
+        batch = _active_command_batch.get()
+        if batch is not None:
+            batch.discard_preview()
         self._stop_queue_preview()
         self._stream_ends_line = True
         self._command_display = CommandDisplayFilter()
@@ -723,7 +749,8 @@ class RichStreamHandler(StreamHandler):
                  if self._command_display.writing else None)
         if visible:
             self._stream_ends_line = visible.endswith("\n")
-        if (self._command_display.queued and not self._show_commands
+        if ((self._command_display.queued or label)
+                and not self._show_commands
                 and _get_console().is_terminal):
             self._stop_spinner()
             if visible:
@@ -732,8 +759,8 @@ class RichStreamHandler(StreamHandler):
             if not self._stream_ends_line:
                 return
             rows = [(name, "queued") for name in self._command_display.queued]
-            if label is not None:
-                rows.append((label or "Command", "writing"))
+            if label:
+                rows.append((label, "queued"))
             if rows == self._preview_rows:
                 return
             self._preview_rows = rows
@@ -760,12 +787,19 @@ class RichStreamHandler(StreamHandler):
         self._writing_label = label
 
     def on_stream_end(self) -> None:
-        self._stop_queue_preview()
         self._stop_spinner()
-        if not self._show_commands:
-            remaining = self._command_display.finish()
-            if remaining:
-                safe_console_print(remaining, style="stream", end="")
+        remaining = "" if self._show_commands else self._command_display.finish()
+        batch = _active_command_batch.get()
+        if (self._queue_preview is not None and batch is not None
+                and batch.enabled and not remaining):
+            batch.discard_preview()
+            batch.live = self._queue_preview
+            self._queue_preview = None
+            self._preview_rows = None
+        else:
+            self._stop_queue_preview()
+        if remaining:
+            safe_console_print(remaining, style="stream", end="")
         self._command_display = CommandDisplayFilter()
         self._writing_label = None
 

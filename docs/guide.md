@@ -14,11 +14,11 @@ The core loop is deliberately minimal: **generate → parse → execute → feed
 1. The LLM produces text containing embedded `Command:` directives with optional backtick-delimited payloads.
    For example, `Command: read_file --description "Read project settings" pyproject.toml`.
    The short description labels the command while it runs and when it completes; it is not passed to the tool.
-   In the default compact terminal view, commands stay visible as a queue while the
-   agent writes them. During batch execution, each command uses the same blue arrow
-   and label as a single command, with a spinner on the right that becomes a green ✓
-   on success or a red ✗ on failure. If execution is interrupted, commands that
-   never started are marked “Not run.”
+   In the default compact terminal view, each command keeps the same blue arrow
+   and label from the moment its description is written through completion.
+   Waiting commands have no status marker. Only the executing command gets a
+   spinner on the right; it becomes a green ✓ on success or a red ✗ on failure.
+   If execution is interrupted, commands that never started are marked “Not run.”
    Described commands show their labels instead of raw directives, payloads, or live
    shell output. Commands without a description still show their details. Pass
    `agent --show-commands "your task"` to use the verbose command display.

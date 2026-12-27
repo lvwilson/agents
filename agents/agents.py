@@ -1454,6 +1454,10 @@ class Agent:
             bool: True if the agent should continue running, False
             otherwise.  Always False in free-form mode.
         """
+        with CommandBatchDisplay(show_commands=self.show_commands) as display:
+            return self._iterate_with_display(free_form, display)
+
+    def _iterate_with_display(self, free_form, display):
         print_iteration_header(
             self.iterations, self.client.cost, self.compute_budget,
             self.client.last_input_tokens, self.client.last_output_tokens,
@@ -1614,16 +1618,16 @@ class Agent:
             # needs from the assistant message just appended.
             return False
 
-        with CommandBatchDisplay(show_commands=self.show_commands) as display:
-            command_response, image_media_tuple_array = process_content(
-                response,
-                on_command_status=display.status,
-                on_command_queue=display.queue,
-                end_session_labels=end_session_labels,
-                show_commands=self.show_commands,
-                blocked_commands=(PLANNING_MODE_BLOCKED_COMMANDS
-                                  if self.planning_mode else None),
-            )
+        command_response, image_media_tuple_array = process_content(
+            response,
+            on_command_status=display.status,
+            on_command_queue=display.queue,
+            end_session_labels=end_session_labels,
+            show_commands=self.show_commands,
+            blocked_commands=(PLANNING_MODE_BLOCKED_COMMANDS
+                              if self.planning_mode else None),
+        )
+        display.close()
 
         # Determine if we should continue running.  This must be checked
         # *before* the overbudget prompt is appended — otherwise the
