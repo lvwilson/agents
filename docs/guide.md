@@ -14,11 +14,14 @@ The core loop is deliberately minimal: **generate → parse → execute → feed
 1. The LLM produces text containing embedded `Command:` directives with optional backtick-delimited payloads.
    For example, `Command: read_file --description "Read project settings" pyproject.toml`.
    The short description labels the command while it runs and when it completes; it is not passed to the tool.
-   While a command is being generated, the terminal shows a writing spinner. Described
-   commands then show their description and execution status instead of the raw directive,
-   payload, or live shell output. Commands without a description still show their details.
-   Pass `agent --show-commands "your task"` to show all command details. Tool results
-   still reach the model in either mode; explicit `stdout` output is not hidden.
+   In the default compact terminal view, commands stay visible as a queue while the
+   agent writes them. During batch execution, the active row turns yellow, successful
+   commands get a green ✓, and failed commands get a red ✗. If execution is interrupted,
+   any remaining rows are marked “Not run.”
+   Described commands show their labels instead of raw directives, payloads, or live
+   shell output. Commands without a description still show their details. Pass
+   `agent --show-commands "your task"` to use the verbose command display.
+   Tool results still reach the model in either mode; explicit `stdout` output is not hidden.
 2. Commands are parsed and executed by `agents.tools` against the real filesystem, shell, and image tools.
 3. Results become the next user message in the conversation.
 4. If no commands are found, the agent is finished.

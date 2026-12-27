@@ -78,6 +78,7 @@ from .loop_detector import (
     LoopGuardedStreamHandler,
 )
 from .ui import (
+    CommandBatchDisplay,
     print_command_status,
     confirm_unresolved_model,
     confirm_dirty_repo,
@@ -1613,13 +1614,15 @@ class Agent:
             # needs from the assistant message just appended.
             return False
 
-        command_response, image_media_tuple_array = process_content(
-            response,
-            on_command_status=print_command_status,
-            show_commands=self.show_commands,
-            blocked_commands=(PLANNING_MODE_BLOCKED_COMMANDS
-                              if self.planning_mode else None),
-        )
+        with CommandBatchDisplay(show_commands=self.show_commands) as display:
+            command_response, image_media_tuple_array = process_content(
+                response,
+                on_command_status=display.status,
+                on_command_queue=display.queue,
+                show_commands=self.show_commands,
+                blocked_commands=(PLANNING_MODE_BLOCKED_COMMANDS
+                                  if self.planning_mode else None),
+            )
 
         # Determine if we should continue running.  This must be checked
         # *before* the overbudget prompt is appended — otherwise the

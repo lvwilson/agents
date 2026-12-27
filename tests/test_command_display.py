@@ -139,3 +139,101 @@ def test_cli_forwards_show_commands(options, show_commands):
          mock.patch.object(app, "run_agent", return_value=("Done", True, "test")) as run:
         app.main(["--nogit", *options, "test command display"])
     assert run.call_args.kwargs["show_commands"] is show_commands
+
+
+def test_live_preview_keeps_written_commands_visible_while_next_is_written():
+    terminal = io.StringIO()
+    console = Console(file=terminal, force_terminal=True, color_system=None)
+    handler = ui.RichStreamHandler()
+    first = (
+        'Command: write_file --description "Save [notes]" hidden.txt\n'
+        f'{FENCE}text\n'
+        'Command: read_file --description "Not a command" hidden-data\n'
+        f'{FENCE}\n'
+    )
+    second = 'Command: read_file --description "Read notes"'
+    with mock.patch.object(ui, "_get_console", return_value=console):
+        handler.on_stream_start()
+        try:
+            for char in first + second:
+                handler.on_stream_token(char)
+            preview = handler._queue_preview
+            assert handler._preview_rows == [
+                ("Save [notes]", "queued"), ("Read notes", "writing"),
+            ]
+        finally:
+            handler.on_stream_end()
+    shown = terminal.getvalue()
+    assert "◇ Save [notes] — Queued" in shown
+    assert "Read notes — Writing command…" in shown
+    assert "hidden" not in shown and "Not a command" not in shown
+    assert handler.get_buffered_text() == first + second
+    assert not preview.is_started
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_live_batch_updates_duplicate_labels_and_keeps_real_outcomes(interrupted):
+    terminal = io.StringIO()
+    console = Console(file=terminal, force_terminal=True, color_system="standard")
+    text = (
+        'Command: write_file --description "Same label" one\n'
+        'Command: write_file --description "Same label" two\n'
+        'Command: write_file --description "Third item" three\n'
+    )
+    snapshots = []
+
+    def execute(command, blocked):
+        snapshots.append(list(display.rows))
+        if len(snapshots) == 1:
+            return "first output\n", [], True
+        if interrupted:
+            raise KeyboardInterrupt
+        return "other output\n", [], command.arguments == "three"
+
+    with mock.patch.object(ui, "_get_console", return_value=console), \
+         mock.patch.object(parser, "_process_command", side_effect=execute):
+        display = ui.CommandBatchDisplay()
+
+        def run():
+            with display:
+                return parser.process_content(
+                    text, on_command_queue=display.queue, on_command_status=display.status,
+                )
+
+        if interrupted:
+            with pytest.raises(KeyboardInterrupt):
+                run()
+        else:
+            assert run() == ("first output\nother output\nother output\n", [])
+
+    assert snapshots[:2] == [
+        [("Same label", "running"), ("Same label", "queued"), ("Third item", "queued")],
+        [("Same label", "success"), ("Same label", "running"), ("Third item", "queued")],
+    ]
+    assert len(snapshots) == (2 if interrupted else 3)
+    assert display.rows == [
+        ("Same label", "success"), ("Same label", "failed"),
+        ("Third item", "skipped" if interrupted else "success"),
+    ]
+    shown = terminal.getvalue()
+    assert "\x1b[93m  Same label — Running…" in shown
+    assert "\x1b[92m  ✓ Same label" in shown
+    assert "\x1b[91m  ✗ Same label" in shown
+    assert "first output" not in shown
+    assert not display.live.is_started
+    assert ui._active_command_batch.get() is None
+
+
+def test_execution_queue_reports_only_the_dispatched_batch():
+    queue = mock.Mock()
+    text = (
+        'Command: read_file --description "Read one" one\n'
+        'Command: read_file --description "Read two" two\n'
+        'Command: write_file --description "Clipped" three\n'
+        'Command: end_session --description "Finish"\n'
+    )
+    with mock.patch.object(parser, "_process_command", return_value=("ok\n", [], True)):
+        cleaned, _ = parser.strip_end_session(text)
+        result, _ = parser.process_content(parser.filter_content(cleaned), on_command_queue=queue)
+    queue.assert_called_once_with(("Read one", "Read two"))
+    assert result == "ok\nok\n"

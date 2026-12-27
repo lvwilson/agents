@@ -8,9 +8,10 @@ renders styled output.  Other modules should not import Rich directly.
 
 import signal
 import sys
+from contextvars import ContextVar
 from dataclasses import dataclass
 
-from rich.console import Console
+from rich.console import Console, Group
 from rich.live import Live
 from rich.spinner import Spinner
 from rich.table import Table
@@ -356,6 +357,81 @@ def print_command_status(label, success=None):
                 live.console.print()
 
 
+
+_active_command_batch = ContextVar("active_command_batch", default=None)
+
+
+def _command_rows(rows):
+    """Render labels literally; color and symbols distinguish lifecycle states."""
+    styles = {
+        "queued": ("◇", "dim", " — Queued"),
+        "writing": ("", "bright_cyan", " — Writing command…"),
+        "running": ("", "bright_yellow", " — Running…"),
+        "success": ("✓", "bright_green", ""),
+        "failed": ("✗", "bright_red", ""),
+        "skipped": ("–", "dim", " — Not run"),
+    }
+    renderables = []
+    for label, state in rows:
+        icon, style, suffix = styles[state]
+        line = Text(f"  {icon + ' ' if icon else ''}{label}{suffix}", style=style)
+        renderables.append(Spinner("dots", text=line, style=style) if not icon else line)
+    return Group(*renderables)
+
+
+class CommandBatchDisplay:
+    """Keep all dispatchable rows visible until the batch has finished."""
+
+    def __init__(self, *, show_commands=False):
+        self.enabled = not show_commands and _get_console().is_terminal
+        self.live = None
+        self.rows = []
+        self.index = 0
+        self.output_ends_line = True
+        self._token = None
+
+    def __enter__(self):
+        return self
+
+    def queue(self, labels):
+        if not self.enabled or len(labels) < 2:
+            return
+        self.rows = [(label, "queued") for label in labels]
+        self.live = Live(_command_rows(self.rows), console=_get_console(),
+                         refresh_per_second=12, redirect_stdout=False,
+                         redirect_stderr=False)
+        self.live.start()
+        self._token = _active_command_batch.set(self)
+        self.live.refresh()
+
+    def status(self, label, success):
+        if self.live is None:
+            print_command_status(label, success)
+            return
+        if success is not None and not self.output_ends_line:
+            self.live.console.print()
+            self.output_ends_line = True
+        state = "running" if success is None else ("success" if success else "failed")
+        self.rows[self.index] = (label, state)
+        if success is not None:
+            self.index += 1
+        self.live.update(_command_rows(self.rows), refresh=True)
+        self.live.console.file.flush()
+
+    def __exit__(self, *exc):
+        if self.live is None:
+            return
+        try:
+            self.rows = [(label, "skipped" if state == "queued" else
+                          "failed" if state == "running" else state)
+                         for label, state in self.rows]
+            self.live.update(_command_rows(self.rows))
+        finally:
+            if self._token is not None:
+                _active_command_batch.reset(self._token)
+            self.live.stop()
+
+
 def _print_command_output(data):
     """Print shell output above a live command line; report if handled."""
     global _command_output_ends_line
@@ -601,6 +677,15 @@ class RichStreamHandler(StreamHandler):
         self._writing_label = None
         self._show_commands = show_commands
         self._command_display = CommandDisplayFilter()
+        self._queue_preview = None
+        self._preview_rows = None
+        self._stream_ends_line = True
+
+    def _stop_queue_preview(self):
+        if self._queue_preview is not None:
+            self._queue_preview.stop()
+            self._queue_preview = None
+            self._preview_rows = None
 
     def _stop_spinner(self) -> None:
         """Stop and clear the spinner if it is running."""
@@ -616,6 +701,8 @@ class RichStreamHandler(StreamHandler):
 
     def on_stream_start(self) -> None:
         super().on_stream_start()
+        self._stop_queue_preview()
+        self._stream_ends_line = True
         self._command_display = CommandDisplayFilter()
         self._writing_label = None
         self._start_spinner()
@@ -625,6 +712,33 @@ class RichStreamHandler(StreamHandler):
         visible = self._command_display.feed(token)
         label = (self._command_display.writing_description
                  if self._command_display.writing else None)
+        if visible:
+            self._stream_ends_line = visible.endswith("\n")
+        if (self._command_display.queued and not self._show_commands
+                and _get_console().is_terminal):
+            self._stop_spinner()
+            if visible:
+                self._stop_queue_preview()
+                safe_console_print(visible, style="stream", end="")
+            if not self._stream_ends_line:
+                return
+            rows = [(name, "queued") for name in self._command_display.queued]
+            if label is not None:
+                rows.append((label or "Command", "writing"))
+            if rows == self._preview_rows:
+                return
+            self._preview_rows = rows
+            renderable = _command_rows(rows)
+            if self._queue_preview is None:
+                self._queue_preview = Live(
+                    renderable, console=_get_console(), refresh_per_second=12,
+                    transient=True, redirect_stdout=False, redirect_stderr=False,
+                )
+                self._queue_preview.start()
+                self._queue_preview.refresh()
+            else:
+                self._queue_preview.update(renderable, refresh=True)
+            return
         if label is None or label != self._writing_label:
             self._stop_spinner()
         if self._show_commands:
@@ -637,6 +751,7 @@ class RichStreamHandler(StreamHandler):
         self._writing_label = label
 
     def on_stream_end(self) -> None:
+        self._stop_queue_preview()
         self._stop_spinner()
         if not self._show_commands:
             remaining = self._command_display.finish()
@@ -649,6 +764,7 @@ class RichStreamHandler(StreamHandler):
 
     def on_stream_reasoning_start(self) -> None:
         super().on_stream_reasoning_start()
+        self._stop_queue_preview()
         self._stop_spinner()
         safe_console_print("\n[dim]# Reasoning[/dim]\n", end="")
 

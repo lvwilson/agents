@@ -97,6 +97,8 @@ class CommandDisplayFilter:
         self._pending = ""
         self._hide = False
         self._description = ""
+        self._label = ""
+        self.queued = []
 
     @property
     def writing(self):
@@ -115,8 +117,15 @@ class CommandDisplayFilter:
 
     def _header(self, line):
         self._description = self._describe_header(line)
+        match = _COMMAND_LINE_RE.fullmatch(line)
+        self._label = (self._description or match.group(1)) if match else ""
         self._hide = bool(self._description)
         return "" if self._hide else line
+
+    def _queue_command(self):
+        if self._label:
+            self.queued.append(self._label)
+            self._label = ""
 
     def feed(self, chunk):
         text = self._pending + chunk
@@ -156,6 +165,7 @@ class CommandDisplayFilter:
                     self._pending = text
                     break
                 else:
+                    self._queue_command()
                     self._state = "line_start"
             elif self._state == "after_hidden_payload":
                 if text == "\r":
@@ -169,6 +179,7 @@ class CommandDisplayFilter:
             else:  # Command-like lines inside a payload are data.
                 body, closing, tail = text.partition(self._fence)
                 if closing:
+                    self._queue_command()
                     if not self._hide:
                         visible.extend((body, closing))
                     self._state = "after_hidden_payload" if self._hide else "prose"
@@ -325,7 +336,7 @@ def filter_content(content):
 
 
 def process_content(content, blocked_commands=None, on_command_status=None, *,
-                    show_commands=False):
+                    show_commands=False, on_command_queue=None):
     """Parse and execute all commands from LLM output.
 
     An explicit ``end_session`` command is never dispatched: on its own
@@ -338,6 +349,8 @@ def process_content(content, blocked_commands=None, on_command_status=None, *,
         on_command_status: Optional callback(label, success), where label is the
             description or, if omitted, the command name. ``None`` means starting;
             True/False means complete/failed. Never changes tool output.
+        on_command_queue: Optional callback receiving the ordered display labels
+            of the dispatchable batch, before any status events.
         show_commands: Echo live shell output even for described commands.
         blocked_commands: Optional iterable of command names to reject.
             Blocked commands — including one wrapped in ``deep_read`` —
@@ -376,30 +389,31 @@ def process_content(content, blocked_commands=None, on_command_status=None, *,
     if len(commands) == 0:
         return "End.", []
 
-    for command in commands:
-        label = command.description or command.command
-        _notify_command_status(on_command_status, label, None)
+    labels = tuple(c.description or c.command for c in commands)
+    _notify_display(on_command_queue, labels)
+    for command, label in zip(commands, labels):
+        _notify_display(on_command_status, label, None)
         echo_token = functions._echo_shell_output.set(
             show_commands or not command.description
         )
         try:
             text, images, success = _process_command(command, blocked_commands)
         except BaseException:
-            _notify_command_status(on_command_status, label, False)
+            _notify_display(on_command_status, label, False)
             raise
         finally:
             functions._echo_shell_output.reset(echo_token)
-        _notify_command_status(on_command_status, label, success)
+        _notify_display(on_command_status, label, success)
         response += text
         image_data_tuple_array.extend(images)
     return reject_prefix + response, image_data_tuple_array
 
 
-def _notify_command_status(callback, label, success):
+def _notify_display(callback, *args):
     """Display failures must never prevent execution or change its result."""
     if callback is not None:
         try:
-            callback(label, success)
+            callback(*args)
         except Exception:
             pass
 
