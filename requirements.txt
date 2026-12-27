@@ -12,9 +12,3 @@ rich>=13.8.1
 # ddgs               — web search tool
 # mcp>=1.0.0         — MCP client tools
 # The web browser also needs a browser binary:  python -m playwright install chromium
-
-[console_scripts]
-agent = agents.agents:main
-agent-commit = agents.cli.commit_cli:main
-agent-docs = agents.tools.docs:main
-agent-memory = agents.cli.memory_cli:main
