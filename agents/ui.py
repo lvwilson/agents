@@ -546,10 +546,18 @@ def print_sigterm():
     console.print("\n  ⚠  SIGTERM received — terminating subprocess…", style="warning")
 
 
-def print_clipped(clipped_chars, response_text):
+def print_command_stream_text(text, *, show_commands=False):
+    """Apply compact display rules to non-streamed response text."""
+    if not show_commands:
+        display = CommandDisplayFilter()
+        text = display.feed(text) + display.finish()
+    safe_console_print(text, style="stream")
+
+
+def print_clipped(clipped_chars, response_text, *, show_commands=False):
     """Display a clipping notice and the filtered response."""
     console.print(f"\n  ✂  Clipped {clipped_chars} characters from response", style="warning")
-    safe_console_print(response_text, style="stream")
+    print_command_stream_text(response_text, show_commands=show_commands)
 
 
 def create_spinner(message="  ◌  Waiting for response…"):
@@ -564,6 +572,7 @@ def create_spinner(message="  ◌  Waiting for response…"):
 # ── Stream handler (decouples backends from Rich) ────────────────────
 
 from .llm_backend import StreamHandler
+from .tools.parser import CommandDisplayFilter
 
 
 class RichStreamHandler(StreamHandler):
@@ -574,9 +583,12 @@ class RichStreamHandler(StreamHandler):
     same streaming UX the backends previously hard-coded.
     """
 
-    def __init__(self):
+    def __init__(self, *, show_commands=False):
         super().__init__()
         self._spinner = None
+        self._writing_command = False
+        self._show_commands = show_commands
+        self._command_display = CommandDisplayFilter()
 
     def _stop_spinner(self) -> None:
         """Stop and clear the spinner if it is running."""
@@ -584,23 +596,40 @@ class RichStreamHandler(StreamHandler):
             self._spinner.stop()
             self._spinner = None
 
-    def _start_spinner(self) -> None:
+    def _start_spinner(self, message=None) -> None:
         """Create and start a fresh spinner."""
         self._stop_spinner()
-        self._spinner = create_spinner()
+        self._spinner = create_spinner() if message is None else create_spinner(message)
         self._spinner.start()
 
     def on_stream_start(self) -> None:
         super().on_stream_start()
+        self._command_display = CommandDisplayFilter()
+        self._writing_command = False
         self._start_spinner()
 
     def on_stream_token(self, token: str) -> None:
         super().on_stream_token(token)
-        self._stop_spinner()
-        safe_console_print(token, style="stream", end="")
+        visible = self._command_display.feed(token)
+        writing = self._command_display.writing
+        if not writing or not self._writing_command:
+            self._stop_spinner()
+        if self._show_commands:
+            visible = token
+        if visible:
+            safe_console_print(visible, style="stream", end="")
+        if writing and not self._writing_command:
+            self._start_spinner("  ◌  Writing command…")
+        self._writing_command = writing
 
     def on_stream_end(self) -> None:
         self._stop_spinner()
+        if not self._show_commands:
+            remaining = self._command_display.finish()
+            if remaining:
+                safe_console_print(remaining, style="stream", end="")
+        self._command_display = CommandDisplayFilter()
+        self._writing_command = False
 
     # ── Reasoning token streaming ────────────────────────────────────
 

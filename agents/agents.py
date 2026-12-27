@@ -96,6 +96,7 @@ from .ui import (
     prompt_plan_approval,
     print_sigterm,
     print_clipped,
+    print_command_stream_text,
     safe_console_print,
     print_warning,
 )
@@ -1050,7 +1051,7 @@ class Agent:
                  local_model=None, local_port=8000, local_host="localhost",
                  session_id=None, model=None, provider=None,
                  planning_mode=False, effort=None, cli_local=False, base_url=None,
-              preserve_reasoning=None, cli_online=False):
+                 preserve_reasoning=None, cli_online=False, show_commands=False):
         """Initialize the Agent.
 
         Args:
@@ -1201,13 +1202,14 @@ class Agent:
         # handler sees every visible token of every generation and can
         # abort a runaway (looping) generation mid-stream.  See
         # agents/loop_detector.py.
+        self.show_commands = show_commands
         self.loop_detector = LoopDetector()
         self.client = create_backend(
             provider,
             model=self.model_name,
             base_url=base_url,
             stream_handler=LoopGuardedStreamHandler(
-                RichStreamHandler(), self.loop_detector
+                RichStreamHandler(show_commands=show_commands), self.loop_detector
             ),
             **backend_kwargs,
         )
@@ -1355,17 +1357,19 @@ class Agent:
         On resume this is a no-op — the seed is part of the saved
         context and must not be duplicated.
         """
-        from .tools.functions import run_console_command
-        from .ui import safe_console_print
-
-        # Display the example assistant response to the user
-        safe_console_print("\n" + EXAMPLE_FIRST_RESPONSE + "\n", style="stream")
+        # Display the seed using the same rules as model-generated commands.
+        print_command_stream_text(
+            "\n" + EXAMPLE_FIRST_RESPONSE, show_commands=self.show_commands,
+        )
 
         # Append the example assistant response
         self.context.append(_form_message("assistant", EXAMPLE_FIRST_RESPONSE))
 
         # Execute the tree command for real
-        tree_output = run_console_command("tree -L 2")
+        tree_output, _ = process_content(
+            EXAMPLE_FIRST_RESPONSE, on_command_status=print_command_status,
+            show_commands=self.show_commands,
+        )
         framed = build_tool_results_message(tree_output)
         self.context.append(_form_message("user", framed))
 
@@ -1555,7 +1559,7 @@ class Agent:
 
         if response_length > filtered_length:
             clipped = response_length - filtered_length
-            print_clipped(clipped, response)
+            print_clipped(clipped, response, show_commands=self.show_commands)
 
         # Anti-looping check: detect if the LLM produced the exact same output twice in a row
         if not free_form and self._last_assistant_response is not None and response == self._last_assistant_response:
@@ -1600,6 +1604,7 @@ class Agent:
         command_response, image_media_tuple_array = process_content(
             response,
             on_command_status=print_command_status,
+            show_commands=self.show_commands,
             blocked_commands=(PLANNING_MODE_BLOCKED_COMMANDS
                               if self.planning_mode else None),
         )
@@ -2144,7 +2149,8 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
               session_id=None, local_model=None, local_port=8000,
               local_host="localhost", nogit=False, model=None, provider=None,
               planning_mode=False, effort=None, cli_local=False, base_url=None,
-              preserve_reasoning=None, cli_online=False, adopt_existing=False):
+              preserve_reasoning=None, cli_online=False, adopt_existing=False,
+              show_commands=False):
     """Create and run an agent, optionally restoring a previous session.
 
     Args:
@@ -2160,6 +2166,7 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
         local_port: Port for local API server
         local_host: Hostname for local API server (default "localhost")
         nogit: If True, skip git status check and auto-commit
+        show_commands: Show raw command directives, payloads, and live shell output.
         adopt_existing: Explicit CLI consent to adopt existing changes.
                Adds a fresh Git snapshot after any session restoration.
         model: Explicit model name.  Online models are auto-detected
@@ -2207,7 +2214,8 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
                   model=model, provider=provider,
                   planning_mode=planning_mode, effort=effort,
                   cli_local=cli_local, cli_online=cli_online, base_url=base_url,
-                  preserve_reasoning=preserve_reasoning)
+                  preserve_reasoning=preserve_reasoning,
+                  show_commands=show_commands)
 
     # Never overwrite a saved session if restoration was interrupted midway.
     context_ready = not (restore and restore_sid)
@@ -2437,6 +2445,9 @@ def _main(argv=None):
                         help='Hostname for the LLM API server (default: LOCAL_LLM_HOST or localhost)')
     parser.add_argument('-a', '--agent', type=str, default='basic_agent.yaml',
                         help='Agent definition YAML file (default: basic_agent.yaml)')
+    parser.add_argument('--show-commands', action='store_true',
+                        help='Show full command directives, payloads, and live output '
+                             'instead of only their descriptions')
     parser.add_argument('--nogit', action='store_true',
                         help='Disable git status check and auto-commit')
     parser.add_argument('-p', '--plan', action='store_true',
@@ -2545,7 +2556,7 @@ def _main(argv=None):
             planning_mode=args.plan, effort=effort_arg,
             cli_local=args.local, cli_online=args.online, base_url=args.base_url,
             preserve_reasoning=args.preserve_reasoning,
-            adopt_existing=adopt_existing)
+            adopt_existing=adopt_existing, show_commands=args.show_commands)
     except ValueError as e:
         # Resolver model validation (e.g. --local with no model anywhere):
         # a clean CLI error, not a traceback.

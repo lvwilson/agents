@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import threading
+from contextvars import ContextVar as _ContextVar
 
 from .outcomes import ToolOutput
 
@@ -102,6 +103,9 @@ def get_default_shell():
     return pwd.getpwuid(os.getuid()).pw_shell
 
 
+_echo_shell_output = _ContextVar("echo_shell_output", default=True)
+
+
 def run_console_command(command: str, backtick_content: str = None) -> str:
     """Execute a console command via the user's shell and return its output.
 
@@ -120,6 +124,9 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
             return s[1:-1]
         return s
 
+    # Reader threads do not inherit the dispatcher's context variable.
+    echo_output = _echo_shell_output.get()
+
     def _read_output(fd, output_list):
         try:
             while True:
@@ -130,10 +137,11 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
                     data = raw.decode("utf-8")
                 except UnicodeDecodeError:
                     data = raw.decode("latin-1")
-                from .. import ui
-                if not ui._print_command_output(data):
-                    _get_tty().write(data)
-                    _get_tty().flush()
+                if echo_output:
+                    from .. import ui
+                    if not ui._print_command_output(data):
+                        _get_tty().write(data)
+                        _get_tty().flush()
                 output_list.append(data)
         except OSError:
             pass

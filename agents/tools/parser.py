@@ -29,12 +29,14 @@ def split_preserving_quotes(s):
     return result
 
 
+_COMMAND_LINE_RE = re.compile(r"^Command: (\S+)[ \t]*(.*)$", re.MULTILINE)
+
+
 def process_slice(content):
     """Extract the first command, its arguments, backtick payload, and remaining content."""
-    command_pattern = r"^Command: (\S+)[ \t]*(.*)$"
     backtick_pattern = r"`````(?:[\w#\+\-]+)?\s*(.*?)`````"
 
-    command_match = re.search(command_pattern, content, re.MULTILINE)
+    command_match = _COMMAND_LINE_RE.search(content)
     if command_match:
         command = command_match.group(1)
         arguments = command_match.group(2)
@@ -84,6 +86,100 @@ def _split_description(arguments):
     return description, arguments[match.end():]
 
 
+class CommandDisplayFilter:
+    """Omit described directives and payloads from a copy of the stream."""
+
+    _prefix = "Command: "
+    _fence = "`" * 5
+
+    def __init__(self):
+        self._state = "line_start"
+        self._pending = ""
+        self._hide = False
+
+    @property
+    def writing(self):
+        return self._state in {"header", "after_header", "payload"}
+
+    def _header(self, line):
+        match = _COMMAND_LINE_RE.fullmatch(line)
+        self._hide = bool(match and _split_description(match.group(2))[0])
+        return "" if self._hide else line
+
+    def feed(self, chunk):
+        text = self._pending + chunk
+        self._pending = ""
+        visible = []
+        while text:
+            if self._state == "line_start":
+                if text.startswith(self._prefix):
+                    self._state = "header"
+                elif self._prefix.startswith(text):
+                    self._pending = text
+                    break
+                else:
+                    self._state = "prose"
+
+            if self._state in {"header", "prose"}:
+                line, newline, text = text.partition("\n")
+                if self._state == "header":
+                    if not newline:
+                        self._pending = line
+                        break
+                    visible.append(self._header(line))
+                    if not self._hide:
+                        visible.append(newline)
+                    self._state = "after_header"
+                else:
+                    visible.extend((line, newline))
+                    if newline:
+                        self._state = "line_start"
+            elif self._state == "after_header":
+                if text.startswith(self._fence):
+                    if not self._hide:
+                        visible.append(self._fence)
+                    text = text[len(self._fence):]
+                    self._state = "payload"
+                elif self._fence.startswith(text):
+                    self._pending = text
+                    break
+                else:
+                    self._state = "line_start"
+            elif self._state == "after_hidden_payload":
+                if text == "\r":
+                    self._pending = text
+                    break
+                if text.startswith(("\r\n", "\n")):
+                    text = text[text.index("\n") + 1:]
+                    self._state = "line_start"
+                else:
+                    self._state = "prose"
+            else:  # Command-like lines inside a payload are data.
+                body, closing, tail = text.partition(self._fence)
+                if closing:
+                    if not self._hide:
+                        visible.extend((body, closing))
+                    self._state = "after_hidden_payload" if self._hide else "prose"
+                    text = tail
+                else:
+                    # The closing fence can straddle chunks.
+                    suffix = len(body) - len(body.rstrip("`"))
+                    if suffix:
+                        self._pending = body[-suffix:]
+                        body = body[:-suffix]
+                    if not self._hide:
+                        visible.append(body)
+                    break
+        return "".join(visible)
+
+    def finish(self):
+        if self._state == "header":
+            return self._header(self._pending)
+        if self._state in {"after_header", "payload"} and self._hide:
+            return ""
+        return self._pending
+
+
 def deduplicate_phase_commands(messages):
     """Flatten Responses assistant messages, removing cross-phase command echoes.
 
@@ -95,7 +191,6 @@ def deduplicate_phase_commands(messages):
     """
     seen = {}
     texts = []
-    command_re = re.compile(r"^Command: (\S+)[ \t]*(.*)$", re.MULTILINE)
     payload_re = re.compile(r"\r?\n`````(?:[\w#\+\-]+)?\s*(.*?)`````", re.DOTALL)
     for message in messages:
         phase = message.get("phase")
@@ -105,7 +200,7 @@ def deduplicate_phase_commands(messages):
         )
         removals = []
         cursor = 0
-        for match in command_re.finditer(text):
+        for match in _COMMAND_LINE_RE.finditer(text):
             if match.start() < cursor:
                 continue  # Command-looking lines inside a tool payload are data.
             payload = payload_re.match(text, match.end())
@@ -217,7 +312,8 @@ def filter_content(content):
     return content
 
 
-def process_content(content, blocked_commands=None, on_command_status=None):
+def process_content(content, blocked_commands=None, on_command_status=None, *,
+                    show_commands=False):
     """Parse and execute all commands from LLM output.
 
     An explicit ``end_session`` command is never dispatched: on its own
@@ -230,6 +326,7 @@ def process_content(content, blocked_commands=None, on_command_status=None):
         on_command_status: Optional callback(label, success), where label is the
             description or, if omitted, the command name. ``None`` means starting;
             True/False means complete/failed. Never changes tool output.
+        show_commands: Echo live shell output even for described commands.
         blocked_commands: Optional iterable of command names to reject.
             Blocked commands — including one wrapped in ``deep_read`` —
             return a BLOCKED notice instead of executing.  Used by
@@ -270,11 +367,16 @@ def process_content(content, blocked_commands=None, on_command_status=None):
     for command in commands:
         label = command.description or command.command
         _notify_command_status(on_command_status, label, None)
+        echo_token = functions._echo_shell_output.set(
+            show_commands or not command.description
+        )
         try:
             text, images, success = _process_command(command, blocked_commands)
         except BaseException:
             _notify_command_status(on_command_status, label, False)
             raise
+        finally:
+            functions._echo_shell_output.reset(echo_token)
         _notify_command_status(on_command_status, label, success)
         response += text
         image_data_tuple_array.extend(images)
