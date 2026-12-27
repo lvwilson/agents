@@ -269,7 +269,7 @@
         "cache_read_cost": 0.1
       },
       "source": "https://aistudio.google.com/docs/models/gemini-4-carbon",
-      "verified_at": "2026-11-22",
+      "verified_at": "2026-12-27",
       "send_temperature": false,
       "pricing_schedule": [
         {
@@ -300,7 +300,29 @@
         "cache_read_cost": 0.15
       },
       "source": "https://aistudio.google.com/docs/models/gemini-4-neon",
-      "verified_at": "2026-11-22",
+      "verified_at": "2026-12-27",
+      "send_temperature": false
+    },
+    {
+      "provider": "gemini",
+      "model": "gemini-helium",
+      "display": "Gemini Helium",
+      "context": 1048576,
+      "max_output": 65536,
+      "effort_levels": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "pricing": {
+        "input_token_cost": 1.5,
+        "output_token_cost": 7.5,
+        "cache_read_cost": 0.075
+      },
+      "source": "https://aistudio.google.com/docs/models/gemini-helium",
+      "verified_at": "2026-12-27",
       "send_temperature": false
     },
     {
@@ -321,38 +343,8 @@
         "cache_read_cost": 0.075
       },
       "source": "https://aistudio.google.com/docs/models/gemini-4-hydrogen",
-      "verified_at": "2026-11-22",
+      "verified_at": "2026-12-27",
       "send_temperature": false
-    },
-    {
-      "provider": "gemini",
-      "model": "gemini-4-argon",
-      "display": "Gemini 4 Argon",
-      "context": 1048576,
-      "max_output": 65536,
-      "effort_levels": [
-        "low",
-        "medium",
-        "high"
-      ],
-      "pricing": {
-        "input_token_cost": 2,
-        "output_token_cost": 10,
-        "cache_read_cost": 0.1
-      },
-      "source": "https://ai.google.dev/gemini-api/docs/models/gemini-4-argon",
-      "verified_at": "2026-11-22",
-      "send_temperature": false,
-      "pricing_schedule": [
-        {
-          "effective_from": "2026-12-01",
-          "pricing": {
-            "input_token_cost": 4,
-            "output_token_cost": 20,
-            "cache_read_cost": 0.2
-          }
-        }
-      ]
     },
     {
       "provider": "gemini",
@@ -372,7 +364,7 @@
         "cache_storage_cost_per_hour": 0.5
       },
       "source": "https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash",
-      "verified_at": "2026-11-22",
+      "verified_at": "2026-12-27",
       "pricing_schedule": [
         {
           "effective_from": "2027-01-01",
@@ -404,7 +396,7 @@
         "cache_storage_cost_per_hour": 0.5
       },
       "source": "https://ai.google.dev/gemini-api/docs/models/gemini-3.6-flash",
-      "verified_at": "2026-11-22",
+      "verified_at": "2026-12-27",
       "pricing_schedule": [
         {
           "effective_from": "2027-01-01",
@@ -436,7 +428,7 @@
         "cache_storage_cost_per_hour": 1
       },
       "source": "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite",
-      "verified_at": "2026-11-22"
+      "verified_at": "2026-12-27"
     }
   ]
 }

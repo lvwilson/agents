@@ -101,7 +101,7 @@ _WRITABLE_KEYS = _VALID_KEYS + ("folder_hash",)
 PROVIDER_DEFAULT_MODELS: dict[str, str] = {
     "anthropic": "claude-opus-4-6",
     "openai": "gpt-5.3-codex",
-    "gemini": "gemini-4-argon",
+    "gemini": "gemini-4-carbon",
     "kimi": "kimi-k3",
     "deepseek": "deepseek-v4-pro",
     "cerebras": "qwen-3.8-27b",

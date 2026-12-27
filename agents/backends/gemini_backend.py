@@ -34,14 +34,14 @@ class GeminiBackend(LLMBackend):
     # longer timeouts for hard prompts. Do not infer capabilities for unknown IDs.
     IMPLICIT_CACHE_MODELS = frozenset({
         "gemini-4-argon", "gemini-4-carbon",
-        "gemini-4-neon", "gemini-4-hydrogen",
+        "gemini-4-neon", "gemini-helium", "gemini-4-hydrogen",
     })
 
     DEFAULT_CONTEXT_WINDOW: int = 1_000_000
 
     def __init__(
         self,
-        model: str = "gemini-4-argon",
+        model: str = "gemini-4-carbon",
         base_url: str | None = None,
         cache_step: int = 2,
         stream_handler: StreamHandler | None = None,
@@ -354,7 +354,7 @@ class GeminiBackend(LLMBackend):
             levels = getattr(self, "EFFORT_LEVELS", ())
             if levels and getattr(self, "reasoning_effort", None) is not None:
                 level = map_effort(self.reasoning_effort, levels, levels[0])
-                # Canonical "none" means minimal, not disabled, on Gemini 3.
+                # Canonical "none" means minimal, not disabled, on models supporting minimal.
                 options["thinking_config"] = types.ThinkingConfig(
                     thinking_level="minimal" if level == "none" else level)
             if cached:
