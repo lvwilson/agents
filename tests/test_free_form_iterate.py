@@ -22,6 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agents import agents as agents_module  # noqa: E402
 from agents.agents import Agent, NO_OUTPUT_REMINDER  # noqa: E402
+from agents.backends.openai_backend import OpenAIBackend  # noqa: E402
+from agents.backends.openai_compat_backend import OpenAICompatBackend  # noqa: E402
 
 _FAKE_CONFIG = {
     "system_prompt": "IMMUTABLE SYSTEM PROMPT",
@@ -137,6 +139,32 @@ class TestInternalCallSitesUseFreeForm(unittest.TestCase):
         self.assertEqual(commit, "concise commit message")
         pe.assert_not_called()
         self.assertNotIn(NO_OUTPUT_REMINDER, _user_texts(agent))
+
+
+class TestOpenAICommandGuidance(unittest.TestCase):
+    def test_only_hosted_openai_command_turns_get_the_guidance(self):
+        cases = (
+            (OpenAIBackend, False, True),
+            (OpenAIBackend, True, False),
+            (OpenAICompatBackend, False, False),
+        )
+        for backend, free_form, expect_guidance in cases:
+            with self.subTest(backend=backend, free_form=free_form):
+                agent = _make_agent()
+                agent.client.__class__ = backend
+                saved_prompt = agent.system_prompt
+                agent.client.generate_response = mock.Mock(return_value="Working.")
+
+                agent._iterate(free_form=free_form)
+
+                sent_prompt = agent.client.generate_response.call_args.args[0]
+                expected_prompt = saved_prompt
+                if not free_form:
+                    expected_prompt += "\n\n" + agents_module._COMMAND_DESCRIPTION_GUIDANCE
+                if expect_guidance:
+                    expected_prompt += "\n\n" + agents_module._OPENAI_COMMAND_GUIDANCE
+                self.assertEqual(sent_prompt, expected_prompt)
+                self.assertEqual(agent.system_prompt, saved_prompt)
 
 
 if __name__ == "__main__":

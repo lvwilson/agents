@@ -32,6 +32,7 @@ from .tools import register_pool as _register_pool
 
 # Local imports
 from .backends import create_backend
+from .backends.openai_backend import OpenAIBackend
 from .config import (
     PROVIDER_DEFAULT_MODELS,
     load_agent_config,
@@ -953,6 +954,16 @@ _COMMAND_DESCRIPTION_GUIDANCE = (
 )
 
 
+# OpenAI Responses can emit both commentary and a final answer in one call.
+_OPENAI_COMMAND_GUIDANCE = (
+    "Follow the required response format. The final answer may include new "
+    "commands and their payloads. Do not repeat any command or payload "
+    "already emitted in commentary or elsewhere in the same response. "
+    "Do not restate progress updates or other information already shown "
+    "in commentary; use the final answer to add what is new."
+)
+
+
 def _with_command_description_guidance(prompt):
     if _COMMAND_DESCRIPTION_GUIDANCE in prompt:
         return prompt
@@ -1478,6 +1489,11 @@ class Agent:
             prompt = self.system_prompt
             if not free_form:
                 prompt = _with_command_description_guidance(prompt)
+                if (
+                    isinstance(self.client, OpenAIBackend)
+                    and _OPENAI_COMMAND_GUIDANCE not in prompt
+                ):
+                    prompt += "\n\n" + _OPENAI_COMMAND_GUIDANCE
             response = self.client.generate_response(prompt, self.context)
         except EmptyResponseError:
             self._empty_response_count += 1
