@@ -480,7 +480,7 @@ class TestChannelSelection(unittest.TestCase):
                 result = wb.read_page("https://example.com")
         self.assertIn("Page body", result)
         chromium.launch.assert_called_once_with(
-            headless=True, channel="chrome",
+            headless=True, channel="chrome", handle_sigint=False,
             args=["--disable-gpu",
                   "--disable-blink-features=AutomationControlled"])
 
@@ -567,7 +567,7 @@ class TestChannelSelection(unittest.TestCase):
                 wb = WebBrowser()
                 wb.read_page("https://example.com")
         chromium.launch.assert_called_once_with(
-            headless=True, channel=None,
+            headless=True, channel=None, handle_sigint=False,
             args=["--disable-gpu",
                   "--disable-blink-features=AutomationControlled"])
 
@@ -581,7 +581,7 @@ class TestChannelSelection(unittest.TestCase):
                 wb = WebBrowser()
                 wb.read_page("https://example.com")
         chromium.launch.assert_called_once_with(
-            headless=True, channel="chrome",
+            headless=True, channel="chrome", handle_sigint=False,
             args=["--disable-gpu",
                   "--disable-blink-features=AutomationControlled"])
 

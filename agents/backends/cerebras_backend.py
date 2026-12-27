@@ -65,6 +65,8 @@ class CerebrasBackend(OpenAICompatBackend):
     # Cerebras' prompt caching is a *latency* feature, not a discount:
     # "Cached tokens are priced the same whether or not the key is set."
     # So cache_read_cost equals the input cost (no hit discount).
+    REASONING_FIELD = "reasoning"
+
     MODEL_PRICING: dict[str, dict[str, float]] = {
         "qwen-3.8-27b": {
             "input_token_cost": 0.99,
@@ -187,6 +189,8 @@ class CerebrasBackend(OpenAICompatBackend):
         # parameter is omitted, so a truthiness check would silently
         # ignore a user's --effort none.
         return {"reasoning_effort": effort}
+
+    USE_ASSISTANT_REASONING_EXTRAS = True
 
     def _assistant_extras(self, message: dict) -> dict:
         """Echo the turn's ``reasoning`` field back into the request.

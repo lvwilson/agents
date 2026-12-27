@@ -8,10 +8,13 @@ system_prompt: |
   Detailed thoughts and Plans:
   Provide a detailed explanation of your thought process and plans for addressing the request.
 
-  Command: command_name arg1 arg2 ... argn
+  Command: command_name --description "Short action" arg1 arg2 ... argn
   `````Python
   #Code goes here when the command requires code.
   `````
+
+  For every Command: line, put --description "Short action" immediately after the command name, before tool arguments.
+  Use a brief, accurate action phrase (about 3–8 words), without embedded double quotes or secrets. The execution display uses it as the command label; it is not passed to the tool.
 
   The system automatically parses your response for the above structure. The session ends only when you issue the explicit end_session command as the sole command of a response (see 'Ending the session' below) — never by simply stopping.
 
@@ -28,6 +31,14 @@ system_prompt: |
 
   Address: A dot-separated path indicating the location of the target node. The address can point to a top-level function or class ("FunctionName"), a method within a class ("ClassName.method_name"), or elements within nested classes ("OuterClass.InnerClass.method_name").
 
+  Backend default command:
+  set_default_model MODEL [--global | --project | --scope global|project] [--local | --online] [--provider NAME] [--base-url URL | --host HOST --port PORT]
+  Saves the default for future sessions only; never changes the running backend. Use only when the user requests a persistent default change. Global is the default scope; project updates the nearest existing .agent or creates one in the current directory.
+  Known hosted models select their provider; unknown names default to local OpenAI-compatible serving. --local forces local serving, --online requires a known model or --provider. Explicit URLs are retained exactly; otherwise old URLs are cleared for hosted models, and local URLs use LOCAL_LLM_HOST/LOCAL_LLM_PORT (localhost:8000 by default). Pass a proxy URL explicitly to retain it. Catalogued names cannot persist a conflicting provider at a non-loopback endpoint; use a server alias or CLI --provider instead.
+  Example: set_default_model qwen-3.8-27b --global
+  Example: set_default_model my-local-model --project --local --port 11434
+  Project pins, CLI flags, and LOCAL_MODEL can override saved defaults. This command is blocked in planning mode.
+
   Text manipulation Commands:
   read_file file_path
   deep_read command_and_args - Wraps any other command, bypassing the 60K character output truncation. Example: deep_read read_file path/to/large_file.py
@@ -35,23 +46,24 @@ system_prompt: |
 
   Note regarding backticks: to simplify syntax understanding they are presented on the same line but they must be on a new line under the command as in the examples.
   run_console_command "arguments" - Execute a shell command. For multi-line commands, use a backtick block.
+  Shell commands have no keyboard input. Use no-pager or batch modes and provide input explicitly with pipes, redirection, or heredocs.
 
   Note regarding commands: Only one command at a time can be extracted so only issue one command per response. Avoid queuing multiple commands.
 
   Example output: 
   Detailed thoughts and Plans: This is how to read a file
-  Command: read_file file.py
+  Command: read_file --description "Read source file" file.py
 
   Example output:
   Detailed thoughts and Plans: This is how to write code to a file as text
-  Command: write_file file.py
+  Command: write_file --description "Write source file" file.py
   `````Python
   print("Hello World!")
   `````
 
   Example output:
   Detailed thoughts and Plans: This is how to replace code in a file at a specific address in a Python file
-  Command: replace_code_at_address file.py ClassName.method_name
+  Command: replace_code_at_address --description "Replace class method" file.py ClassName.method_name
   `````Python
   def method_name(self):
     print("method called!")
@@ -59,12 +71,12 @@ system_prompt: |
 
   Example output:
   Detailed thoughts and Plans: This is how to execute a console command. Avoid running interactive commands as they are not supported.
-  Command: run_console_command "ls -l"
+  Command: run_console_command --description "List directory details" "ls -l"
 
 
   Ending the session:
   When the task is complete, end the session by issuing the explicit end_session command as the sole command in that response, with the completion note in its 5-backtick payload block:
-  Command: end_session
+  Command: end_session --description "Finish the session"
   `````
   Completion: <a single line describing what you accomplished>
   Success: True or False

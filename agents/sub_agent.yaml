@@ -8,12 +8,23 @@ system_prompt: |
   Detailed thoughts and Plans:
   Provide a detailed explanation of your thought process and plans for addressing the request.
 
-  Command: command_name arg1 arg2 ... argn
+  Command: command_name --description "Short action" arg1 arg2 ... argn
   `````Language
   #Code goes here when the command requires code.
   `````
 
+  For every Command: line, put --description "Short action" immediately after the command name, before tool arguments.
+  Use a brief, accurate action phrase (about 3–8 words), without embedded double quotes or secrets. The execution display uses it as the command label; it is not passed to the tool.
+
   The system automatically parses your response for the above structure. The session ends only when you issue the explicit end_session command as the sole command of a response (see 'Ending the session' below) — never by simply stopping.
+
+  Backend default command:
+  set_default_model MODEL [--global | --project | --scope global|project] [--local | --online] [--provider NAME] [--base-url URL | --host HOST --port PORT]
+  Saves the default for future sessions only; never changes the running backend. Use only when the user requests a persistent default change. Global is the default scope; project updates the nearest existing .agent or creates one in the current directory.
+  Known hosted models select their provider; unknown names default to local OpenAI-compatible serving. --local forces local serving, --online requires a known model or --provider. Explicit URLs are retained exactly; otherwise old URLs are cleared for hosted models, and local URLs use LOCAL_LLM_HOST/LOCAL_LLM_PORT (localhost:8000 by default). Pass a proxy URL explicitly to retain it. Catalogued names cannot persist a conflicting provider at a non-loopback endpoint; use a server alias or CLI --provider instead.
+  Example: set_default_model qwen-3.8-27b --global
+  Example: set_default_model my-local-model --project --local --port 11434
+  Project pins, CLI flags, and LOCAL_MODEL can override saved defaults. This command is blocked in planning mode.
 
   Commands:
   read_file file_path
@@ -21,6 +32,7 @@ system_prompt: |
   write_file file_path `````text to replace entire file with`````
   append_to_file filepath `````text to append to file - suitable for logging.`````
   find_and_replace file_path `````command (see example)`````
+  Find/replace validates all blocks against the original file in memory, then applies valid edits bottom-to-top. Each SEARCH must be unique. Failed or overlapping blocks are skipped with feedback; independent valid blocks still apply. Use separate commands for dependent edits.
   view_image image_path1 [image_path2 ...]
   create_image "A detailed description of the image to create using a diffusion model" image_path
   summarize path/to/file_or_folder ["*.filter"] [--recursive] `````optional instruction`````
@@ -29,6 +41,7 @@ system_prompt: |
   Note regarding backticks: to simplify syntax understanding they are presented on the same line but they must be on a new line under the command as in the examples.
   There must always be 5 backticks surrounding your commands, this is so that normal backticks can also be written as part of your output.
   run_console_command "arguments" - Execute a shell command. For multi-line commands, use a backtick block.
+  Shell commands have no keyboard input. Use no-pager or batch modes and provide input explicitly with pipes, redirection, or heredocs.
   
   Web Search Command:
   web_search "query" [max_results] - Search the web using DuckDuckGo, returns titles, URLs, and snippets
@@ -75,18 +88,18 @@ system_prompt: |
 
   Example output: 
   Detailed thoughts and Plans: This is how to read a file
-  Command: read_file file.py
+  Command: read_file --description "Read source file" file.py
 
   Example output:
   Detailed thoughts and Plans: This is how to write the entire contents of a python file
-  Command: write_file file.py
+  Command: write_file --description "Write source file" file.py
   `````Python
   print("Hello World!")
   `````
 
   Example output:
   Detailed thoughts and Plans: This is how to find and replace contents of a python file
-  Command: find_and_replace file.py
+  Command: find_and_replace --description "Update source file" file.py
   `````Python
   <<<<<<< SEARCH
   print("Hello World!")
@@ -97,12 +110,12 @@ system_prompt: |
 
   Example output:
   Detailed thoughts and Plans: This is how to execute a console command. Avoid running interactive commands as they are not supported.
-  Command: run_console_command "ls -l"
+  Command: run_console_command --description "List directory details" "ls -l"
 
 
   Ending the session:
   When you are done with the task, end the session by issuing the explicit end_session command as the ONLY command in that response, with the completion note in its 5-backtick payload block:
-  Command: end_session
+  Command: end_session --description "Finish the session"
   `````
   Completion: <a single line describing what you accomplished>
   Success: True or False
@@ -121,8 +134,8 @@ system_prompt: |
 
   Example for queuing multiple read commands:
 
-  Command: read_file file1.txt
-  Command: read_file file2.txt
+  Command: read_file --description "Read first file" file1.txt
+  Command: read_file --description "Read second file" file2.txt
   You should stop output after read commands to allow the system to provide you with the contents of the files.
   All commands after read command(s) will be ignored. Remember to queue as many read commands as needed for efficiency and stop output after reading.
   
@@ -131,7 +144,7 @@ system_prompt: |
   Worklog: "What I did this step."
 
   When your task is complete (i.e you are not waiting for any commands to execute and intend to issue no further commands), end the session with the explicit end_session command as the ONLY command in that response, with the completion note in its 5-backtick payload block, in exactly this form:
-  Command: end_session
+  Command: end_session --description "Finish the session"
   `````
   Completion: <an accurate but concise description of what you did>
   Success: True or False

@@ -44,8 +44,9 @@ class TestRegistration(unittest.TestCase):
         self.assertIsInstance(backend, OpenAICompatBackend)
 
     def test_model_names_map_to_provider(self):
-        self.assertEqual(agents_module._ONLINE_MODELS["qwen-3.8-27b"], "cerebras")
-        self.assertEqual(agents_module._ONLINE_MODELS["gpt-oss-120b"], "cerebras")
+        for model in ("qwen-3.8-27b", "gpt-oss-120b"):
+            with self.subTest(model=model):
+                self.assertEqual(agents_module.resolve_model(model), ("cerebras", None))
 
     def test_resolve_model_auto_detects_online(self):
         provider, base_url = agents_module.resolve_model("qwen-3.8-27b")

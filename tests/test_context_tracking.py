@@ -148,7 +148,9 @@ class TestOneShotSummarizeDoesNotClobberTracking(unittest.TestCase):
 
         from agents.tools import summarize as _sum_mod
 
-        def fake_process_content(response, blocked_commands=None):
+        def fake_process_content(response, blocked_commands=None, on_command_status=None,
+                                 *, show_commands=False):
+            self.assertIs(on_command_status, agents_module.print_command_status)
             # What the real dispatch does for 'Command: summarize …':
             # call the registered one-shot LLM with a small fresh
             # conversation (the registered closure must restore the
@@ -200,9 +202,9 @@ class TestOneShotSquashDoesNotClobberTracking(unittest.TestCase):
         config = {**_FAKE_CONFIG, "squash_prompt": "SQUASH PROMPT"}
 
         def _one_turn(self):
-            # Exactly one real command turn — run_agent saves the context
-            # BEFORE the post-run episode turns, so the main conversation
-            # must have produced the tracking values.  A plain function
+            # Exactly one real command turn. The session is saved after
+            # post-run episode turns, whose side-channel compression must
+            # preserve main-conversation tracking. A plain function
             # (not a Mock side_effect) becomes a bound method when set as
             # the class attribute, so it receives self.
             return self._iterate()
@@ -228,6 +230,7 @@ class TestOneShotSquashDoesNotClobberTracking(unittest.TestCase):
              mock.patch.object(agents_module, "is_git_repo",
                                return_value=False), \
              mock.patch.object(Agent, "run", _one_turn), \
+             mock.patch.object(Agent, "print_final_summary"), \
              mock.patch.object(Agent, "_seed_first_turn"), \
              mock.patch.object(agents_module, "process_content",
                                return_value=("ok output", [])):
@@ -362,7 +365,7 @@ class TestGeminiNoUsageKeepsLastValues(unittest.TestCase):
     def test_missing_usage_metadata_keeps_last_tracking(self):
         with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "k"}):
             with mock.patch("google.genai.Client") as client_cls:
-                backend = GeminiBackend(model="gemini-3-flash-preview")
+                backend = GeminiBackend(model="gemini-3.6-flash")
 
         ctx = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
         stream = client_cls.return_value.models.generate_content_stream

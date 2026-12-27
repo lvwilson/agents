@@ -8,13 +8,19 @@ command names to functions in this module via ``getattr(functions, name)``.
 
 import atexit as _atexit
 import difflib
-import io
+import errno as _errno
 import os
 import pty
 import pwd
+import select as _select
+import signal
 import subprocess
 import sys
-import threading
+import termios as _termios
+from contextvars import ContextVar as _ContextVar
+
+from ..processes import stop_process_tree as _stop_process_tree
+from .outcomes import ToolOutput
 
 from . import code_scissors
 from . import codemanipulator
@@ -82,7 +88,12 @@ def terminate_process():
     global _process
     if _process:
         print("Terminating process...", file=_get_tty())
-        _process.terminate()
+        try:
+            # Shell tools own a separate session. Never signal the agent's
+            # foreground process group (which also owns feedback input).
+            os.killpg(_process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
 
 
 # ── Shell helpers ───────────────────────────────────────────────────
@@ -92,6 +103,18 @@ def get_default_shell():
     if sys.platform == "win32":
         return os.getenv("COMSPEC", "cmd.exe")
     return pwd.getpwuid(os.getuid()).pw_shell
+
+
+_echo_shell_output = _ContextVar("echo_shell_output", default=True)
+
+
+_INTERACTIVE_GUIDANCE = (
+    "Interactive terminal commands and pagers are not supported. "
+    "Retry without a pager (for example, `git --no-pager diff`), "
+    "use `cat`, `head`, or `sed` for file output, or use the command's "
+    "non-interactive or batch option and provide any required input explicitly."
+)
+_PAGER_ENV = {"PAGER": "cat", "GIT_PAGER": "cat", "MANPAGER": "cat", "SYSTEMD_PAGER": "cat"}
 
 
 def run_console_command(command: str, backtick_content: str = None) -> str:
@@ -112,34 +135,18 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
             return s[1:-1]
         return s
 
-    def _read_output(fd, output_list):
-        try:
-            while True:
-                raw = os.read(fd, io.DEFAULT_BUFFER_SIZE)
-                if not raw:
-                    break
-                try:
-                    data = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    data = raw.decode("latin-1")
-                _get_tty().write(data)
-                _get_tty().flush()
-                output_list.append(data)
-        except OSError:
-            pass
+    echo_output = _echo_shell_output.get()
 
     try:
         output = []
+        master_fd = slave_fd = None
         try:
             master_fd, slave_fd = pty.openpty()
-            # Use backtick content as the command if provided (multi-line
-            # support).  Backtick content is passed to the shell verbatim
-            # (no quote stripping/unescaping) so scripts are not mangled.
+            # Preserve scripts verbatim; only inline commands have the
+            # legacy outer quote and escaped quote handling.
             if backtick_content is not None:
                 stripped_command = backtick_content.strip()
             elif "\n" in command:
-                # Multi-line script arrived via the positional argument
-                # (e.g. backtick block with no inline command) — verbatim.
                 stripped_command = command.strip()
             else:
                 stripped_command = _strip_quotes(command)
@@ -147,30 +154,90 @@ def run_console_command(command: str, backtick_content: str = None) -> str:
 
             shell_path = get_default_shell()
             popen_kwargs = dict(
-                shell=True, stdin=slave_fd, stdout=slave_fd,
-                stderr=slave_fd, text=True, close_fds=True,
+                shell=True, stdin=subprocess.DEVNULL, stdout=slave_fd,
+                stderr=slave_fd, close_fds=True, start_new_session=True,
+                env={**os.environ, **_PAGER_ENV},
             )
             if shell_path:
                 popen_kwargs["executable"] = shell_path
 
             _process = subprocess.Popen(stripped_command, **popen_kwargs)
             os.close(slave_fd)
+            slave_fd = None
 
-            output_thread = threading.Thread(target=_read_output, args=(master_fd, output))
-            output_thread.start()
-            _process.wait()
-            output_thread.join()
-            os.close(master_fd)
+            # Observe terminal state rather than inspecting shell syntax or
+            # matching output. Pagers and TUIs disable canonical input so
+            # they can read individual keystrokes, even via the output PTY.
+            # Poll during quiet periods too: a program need not emit a prompt.
+            terminal_poll = _select.poll()
+            terminal_poll.register(master_fd, _select.POLLIN)
+            while True:
+                raw = None
+                if terminal_poll.poll(50):
+                    try:
+                        raw = os.read(master_fd, 8192)
+                    except OSError as exc:
+                        # Linux PTY masters signal EOF with EIO.
+                        if exc.errno != _errno.EIO:
+                            raise
+                        break
+                    if not raw:
+                        break
+                try:
+                    canonical_input = _termios.tcgetattr(master_fd)[3] & _termios.ICANON
+                except _termios.error as exc:
+                    # Some systems lose terminal attributes when the last
+                    # slave closes. Keep draining any remaining output.
+                    if exc.args[0] not in (_errno.EIO, _errno.ENXIO):
+                        raise
+                    canonical_input = True
+                if not canonical_input:
+                    _stop_process_tree(_process)
+                    return ToolOutput(_INTERACTIVE_GUIDANCE, False)
+                if raw is None:
+                    continue
+                try:
+                    data = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    data = raw.decode("latin-1")
+                if echo_output:
+                    from .. import ui
+                    if not ui._print_command_output(data):
+                        _get_tty().write(data)
+                        _get_tty().flush()
+                output.append(data)
+            success = _process.wait() == 0
         except KeyboardInterrupt:
-            pass
+            # Keep cancellation distinct from failure so the command queue
+            # is skipped and control returns to the feedback prompt.
+            if _process is not None:
+                try:
+                    print("Terminating process...", file=_get_tty())
+                    _stop_process_tree(_process)
+                except Exception:
+                    pass
+            raise
+        finally:
+            _process = None
+            for fd in (slave_fd, master_fd):
+                if fd is not None:
+                    os.close(fd)
 
-        _process = None
         combined_output = "".join(output)
-        return combined_output if combined_output else "ok"
+        return ToolOutput(combined_output if combined_output else "ok", success)
     except subprocess.CalledProcessError as e:
-        return f"An error occurred: {e.stderr}"
+        return ToolOutput(f"An error occurred: {e.stderr}", False)
     except Exception as e:
-        return f"An error occurred: {str(e)}"
+        return ToolOutput(f"An error occurred: {str(e)}", False)
+
+
+# ── Backend defaults ────────────────────────────────────────────────
+
+def set_default_model(*args):
+    """Save a global/project model default for future sessions."""
+    from .default_model import set_default_model as _set_default_model
+
+    return _set_default_model(*args)
 
 
 # ── File I/O tools ─────────────────────────────────────────────────
@@ -201,8 +268,8 @@ def read_file(file_path):
     """
     content, err = _read_file_safe(file_path)
     if err:
-        return err
-    return content
+        return ToolOutput(err, False)
+    return ToolOutput(content)
 
 
 def write_file(file_path, code):
@@ -222,7 +289,7 @@ def write_file(file_path, code):
     if existing:
         original_content, err = _read_file_safe(file_path)
         if err:
-            return err
+            return ToolOutput(err, False)
     else:
         original_content = ""
 
@@ -230,7 +297,7 @@ def write_file(file_path, code):
         with open(file_path, "w") as f:
             f.write(code)
     except Exception as e:
-        return f"{file_path} write error: {e}"
+        return ToolOutput(f"{file_path} write error: {e}", False)
 
     if existing and original_content:
         added = removed = 0
@@ -255,7 +322,7 @@ def append_to_file(file_path, log_message):
     """
     original_content, err = _read_file_safe(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
 
     original_length = len(original_content)
 
@@ -274,21 +341,29 @@ def append_to_file(file_path, log_message):
         return (f"{file_path} successfully appended. Original length: {original_length}, "
                 f"New length: {new_length}.\n\nDiff:\n{diff}")
     except Exception as e:
-        return f"{file_path} append error: {e}"
+        return ToolOutput(f"{file_path} append error: {e}", False)
 
 
 # ── Find-and-replace tool ──────────────────────────────────────────
 
 def find_and_replace(file_path, command):
-    """Perform a find-and-replace on *file_path* using the SEARCH/REPLACE block syntax.
+    """Validate all SEARCH/REPLACE blocks, then apply valid edits bottom-up.
 
-    Returns a status message with a unified diff of the changes.
+    Returns per-block failure feedback and a unified diff of saved changes.
     """
     original_content, err = _read_file_safe(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
 
-    modified_content = findreplace.find_replace(original_content, command)
+    result = findreplace.validated_find_replace(original_content, command)
+    modified_content = result.content
+    feedback = (
+        f"Applied {result.applied_blocks} block(s); skipped {len(result.errors)} block(s)."
+    )
+    if result.errors:
+        feedback += "\n" + "\n".join(result.errors)
+    if modified_content == original_content:
+        return ToolOutput(f"{file_path} unchanged.\n{feedback}", not result.errors)
 
     diff = "\n".join(difflib.unified_diff(
         original_content.splitlines(), modified_content.splitlines(),
@@ -298,9 +373,10 @@ def find_and_replace(file_path, command):
     try:
         with open(file_path, "w") as f:
             f.write(modified_content)
-        return f"{file_path} successfully written.\n\nDiff:\n{diff}"
+        return ToolOutput(f"{file_path} successfully written.\n{feedback}\n\nDiff:\n{diff}", not result.errors)
     except Exception as e:
-        return f"{file_path} write error: {e}"
+        errors = "\n".join(result.errors)
+        return ToolOutput(f"{file_path} write error: {e}\nValidation errors:\n{errors or 'none'}", False)
 
 
 # ── Code-scissors (line-based insert/replace) ──────────────────────
@@ -317,41 +393,41 @@ def _write_or_error(file_path, content):
             f.write(content)
         return f"{file_path} successfully written."
     except Exception as e:
-        return f"{file_path} write error: {e}"
+        return ToolOutput(f"{file_path} write error: {e}", False)
 
 
 def insert_text_after_matching_line(file_path, line, new_code):
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     return _write_or_error(file_path, code_scissors.insert_after(source, line, new_code))
 
 
 def insert_text_before_matching_line(file_path, line, new_code):
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     return _write_or_error(file_path, code_scissors.insert_before(source, line, new_code))
 
 
 def replace_text_before_matching_line(file_path, line, new_code):
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     return _write_or_error(file_path, code_scissors.replace_before(source, line, new_code))
 
 
 def replace_text_after_matching_line(file_path, line, new_code):
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     return _write_or_error(file_path, code_scissors.replace_after(source, line, new_code))
 
 
 def replace_text_between_matching_lines(file_path, line1, line2, new_code):
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     return _write_or_error(file_path, code_scissors.replace_between(source, line1, line2, new_code))
 
 
@@ -361,56 +437,56 @@ def read_code_signatures_and_docstrings(file_path):
     """Return function/class signatures and docstrings from *file_path*."""
     source, err = _read_file_safe(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     try:
         return codemanipulator.get_signatures_and_docstrings(source)
     except Exception as e:
-        return f"{file_path} parse error: {e}"
+        return ToolOutput(f"{file_path} parse error: {e}", False)
 
 
 def replace_docstring_at_address(file_path, address, new_docstring):
     """Replace the docstring at *address* inside *file_path*."""
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     source = codemanipulator.change_docstring(source, address, new_docstring)
     try:
         return codemanipulator.write_code(file_path, source)
     except Exception as e:
-        return f"{file_path} write error: {e}"
+        return ToolOutput(f"{file_path} write error: {e}", False)
 
 
 def read_code_at_address(file_path, address):
     """Return the source code at *address* inside *file_path*."""
     source, err = _read_file_safe(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     try:
         return codemanipulator.read_code_at_address(source, address)
     except Exception as e:
-        return f"{file_path} parse error: {e}"
+        return ToolOutput(f"{file_path} parse error: {e}", False)
 
 
 def replace_code_at_address(file_path, address, new_code):
     """Replace the code at *address* inside *file_path* with *new_code*."""
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     try:
         source = codemanipulator.replace_code(source, address, new_code)
     except Exception as e:
-        return f"{file_path} replace error: {e}"
+        return ToolOutput(f"{file_path} replace error: {e}", False)
     try:
         return codemanipulator.write_code(file_path, source)
     except Exception as e:
-        return f"{file_path} write error: {e}"
+        return ToolOutput(f"{file_path} write error: {e}", False)
 
 
 def add_code_after_address(file_path, address, new_code):
     """Add *new_code* after *address* inside *file_path*."""
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     source = codemanipulator.insert_code_after(source, address, new_code)
     return _write_or_error(file_path, source)
 
@@ -419,7 +495,7 @@ def add_code_before_address(file_path, address, new_code):
     """Add *new_code* before *address* inside *file_path*."""
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     source = codemanipulator.insert_code_before(source, address, new_code)
     return _write_or_error(file_path, source)
 
@@ -428,7 +504,7 @@ def remove_code_at_address(file_path, address):
     """Remove the code at *address* inside *file_path*."""
     source, err = _read_or_error(file_path)
     if err:
-        return err
+        return ToolOutput(err, False)
     source = codemanipulator.remove_code(source, address)
     return _write_or_error(file_path, source)
 
@@ -547,7 +623,7 @@ def web_search(query, max_results=None):
             search = DDGS()
         results = list(search.text(query, max_results=n))
     except Exception as e:
-        return f"Search error: {e}"
+        return ToolOutput(f"Search error: {e}", False)
 
     if not results:
         return f"No results found for: {query}"

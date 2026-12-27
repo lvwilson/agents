@@ -13,7 +13,9 @@ import signal
 import sys
 import time
 import traceback
-from typing import Optional
+from typing import Callable, Optional
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 
 # Third-party imports
 import yaml
@@ -40,8 +42,13 @@ from .cli.model_table import print_model_table
 from .git_utils import (
     is_git_repo,
     check_git_clean,
-    git_add_and_commit,
+    review_and_commit,
     get_all_changed_files,
+    build_adoption_context,
+)
+from .commit_review import (
+    _extract_commit_message,  # Backwards-compatible import for callers.
+    request_commit_message as review_commit_message,
 )
 from .memory import (
     format_memory_view,
@@ -71,6 +78,9 @@ from .loop_detector import (
     LoopGuardedStreamHandler,
 )
 from .ui import (
+    print_command_status,
+    confirm_unresolved_model,
+    confirm_dirty_repo,
     RichStreamHandler,
     print_banner,
     print_iteration_header,
@@ -86,58 +96,369 @@ from .ui import (
     prompt_plan_approval,
     print_sigterm,
     print_clipped,
+    print_command_stream_text,
     safe_console_print,
+    print_warning,
 )
 
 # ── Global state ─────────────────────────────────────────────────────
 script_dir = os.path.dirname(os.path.realpath(__file__))
 
 
-# Known online models mapped to their provider.  When -m specifies one
-# of these, the provider is auto-detected and the -o flag is not required.
-_ONLINE_MODELS: dict[str, str] = {
-    # Anthropic
-    "claude-sonnet-4-6": "anthropic",
-    "claude-opus-4-6": "anthropic",
-    "claude-opus-5": "anthropic",
-    "claude-fable-5": "anthropic",
-    "MiniMax-M2.5": "anthropic",
-    # OpenAI
-    "gpt-5.2": "openai",
-    "gpt-5.2-mini": "openai",
-    "gpt-5.3": "openai",
-    "gpt-5.3-mini": "openai",
-    "gpt-5.3-codex": "openai",
-    # Gemini
-    "gemini-3.1-pro-preview": "gemini",
-    "gemini-3.1-pro-preview-customtools": "gemini",
-    "gemini-3-flash-preview": "gemini",
-    # Kimi
-    "kimi-k3": "kimi",
-    # DeepSeek
-    "deepseek-v4-pro": "deepseek",
-    # Cerebras
-    "qwen-3.8-27b": "cerebras",
-    "gpt-oss-120b": "cerebras",
-}
+# Model → provider mapping for the *hosted* (online) models.  Built
+# live from the backends' own model tables (the same data that
+# ``--list-models`` shows) so it never goes stale when a backend adds
+# or renames a model; a small static fallback keeps resolution working
+# if the backend registry fails to load.  NOTE: this is the catalog of
+# *hosted* models only — a name that is not in it is not automatically
+# hosted: locally served models (Ollama/vLLM/llama.cpp) may use the
+# exact same name as a hosted one, and the pinned ``base_url`` decides
+# (see :func:`resolve_backend_target`).
+_ONLINE_MODELS: dict[str, str] = {}
+
+
+def _local_base_url(local_host="localhost", local_port=8000) -> str:
+    """Canonical local/remote LLM server URL: ``http://host:port/v1``.
+
+    Local OpenAI-compatible servers (Ollama, vLLM, llama.cpp, …) expose
+    their API under ``/v1``, so generated destinations carry the suffix.
+    Explicit ``base_url`` pins are used verbatim and must include the
+    server's required API path.
+    """
+    return f"http://{_format_host_for_url(local_host)}:{local_port}/v1"
+
+
+def _looks_local_base_url(base_url: str) -> bool:
+    """Return True when *base_url* points at a local machine.
+
+    The decision only gates which provider may drive the connection:
+    anything not obviously local (proxy, LAN host, …) is honoured as
+    the provider was pinned, pin included.
+    """
+    try:
+        host = urlsplit(base_url).hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host.lower().rstrip(".") == "localhost":
+        return True
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
+
+
+def _build_online_models_catalog() -> dict[str, str]:
+    """Build ``{hosted_model: provider}`` from the backend model tables.
+
+    Reads each backend class's own ``MODEL_PRICING`` /
+    ``MODEL_DISPLAY_NAMES`` / ``MODEL_CONTEXT_WINDOWS`` entries (the
+    same source ``--list-models`` renders), so the catalog can never
+    drift from what the backends actually bill and report.
+    """
+    from .backends import list_available_models
+    catalog: dict[str, str] = {}
+    for entry in list_available_models():
+        catalog[entry["model"]] = entry["provider"]
+    if not catalog:
+        # Registry failed to load (import error, …): keep resolution
+        # working with the last-known-good static map.
+        catalog = {
+            "claude-sonnet-4-6": "anthropic",
+            "claude-opus-4-6": "anthropic",
+            "claude-opus-5": "anthropic",
+            "claude-fable-5": "anthropic",
+            "gpt-5.2": "openai",
+            "gpt-5.2-mini": "openai",
+            "gpt-5.3": "openai",
+            "gpt-5.3-mini": "openai",
+            "gpt-5.3-codex": "openai",
+            "gemini-4-carbon": "gemini",
+            "gemini-4-neon": "gemini",
+            "gemini-helium": "gemini",
+            "gemini-4-hydrogen": "gemini",
+            "gemini-3.8-flash": "gemini",
+            "gemini-3.6-flash": "gemini",
+            "gemini-3.5-flash-lite": "gemini",
+            "kimi-k3": "kimi",
+            "deepseek-v4-pro": "deepseek",
+            "deepseek-v4-flash": "deepseek",
+            "qwen-3.8-27b": "cerebras",
+            "gpt-oss-120b": "cerebras",
+            "MiniMax-M2.5": "minimax",
+        }
+    return catalog
+
+
+def _online_models() -> dict[str, str]:
+    """Return the offline hosted catalog, including explicit metadata updates."""
+    global _ONLINE_MODELS
+    _ONLINE_MODELS = _build_online_models_catalog()
+    return _ONLINE_MODELS
 
 
 def resolve_model(model, local_host="localhost", local_port=8000):
-    """Resolve an explicit ``-m`` model name to ``(provider, base_url)``.
+    """Resolve a ``-m`` model name to ``(provider, base_url)``.
 
-    Shared by :class:`Agent` and ``agent-commit`` so the two never
-    drift apart.
+    Thin wrapper around :func:`resolve_backend_target`, kept for
+    API compatibility: the model-level view of the full resolver
+    (``agent-commit`` and the sub-agent pool now call
+    ``resolve_backend_target`` / ``_online_models`` directly).
 
-    Returns:
-        * Known online model → ``(its_provider, None)`` — the caller
-          falls back to the configured ``base_url``.
-        * Unknown name → ``(None, local_base_url)`` — the caller keeps
-          its current provider and points at the local server.
+    * Hosted model (in the catalog, and no server is pinned for it) →
+      ``(its_provider, None)``.
+    * Local declaration (name not in the catalog, or a pinned local
+      server) → ``(None, local_base_url)`` (legacy local sentinel).
     """
-    provider = _ONLINE_MODELS.get(model)
-    if provider is not None:
+    provider, _model, base_url = resolve_backend_target(
+        model_name=model, local_model=None,
+        local_host=local_host, local_port=local_port,
+    )
+    if base_url is None and provider is not None:
         return provider, None
-    return None, f"http://{_format_host_for_url(local_host)}:{local_port}"
+    return None, base_url
+
+
+def resolve_backend_target(
+    *,
+    model_name: str | None = None,
+    local_model: str | None = None,
+    local_host: str = "localhost",
+    local_port: int = 8000,
+    cli_provider: str | None = None,
+    cli_local: bool = False,
+    cli_online: bool = False,
+    cli_base_url: str | None = None,
+    config_provider: str | None = None,
+    config_model: str | None = None,
+    config_base_url: str | None = None,
+    confirm_local_fallback: Callable[[str, str], bool] | None = None,
+) -> tuple[str, str, str | None]:
+    """Resolve which backend must serve this run.
+
+    The single decision point for provider / model / destination,
+    shared by the ``agent`` CLI and ``agent-commit`` so the two never
+    drift.  Returns ``(provider, model, base_url)`` — the exact
+    arguments to pass to ``create_backend``.
+
+    With ``cli_online`` (``-o``), automatic local fallback is disabled:
+    unknown names requiring that fallback raise ValueError. LOCAL_MODEL and
+    inherited loopback endpoints are ignored; an explicit local endpoint or
+    ``cli_local`` conflicts with online mode. Explicit providers and remote
+    endpoints can still serve names absent from the hosted catalog.
+
+    Runtime callers supply ``confirm_local_fallback(model, base_url)`` to warn
+    and obtain consent before an unresolved name implicitly falls back locally.
+    A declined confirmation raises ValueError before backend creation. Pure
+    configuration/inspection callers omit the hook and do not prompt.
+    Explicit runtime local, provider, and endpoint selections do not need
+    confirmation. Unknown names on inherited loopback endpoints still prompt,
+    including defaults persisted by the model-selection tools.
+
+    Rules (in resolution order, after applying online mode):
+
+    1. **Forced local** — the ``--local`` flag, a pinned ``base_url``
+       that points at this machine, or the ``LOCAL_MODEL`` env var
+       (auto-enable; an explicit ``-m`` / ``-o`` yields to neither) —
+       the run talks to the local server.  Local traffic **never uses
+       a hosted provider's SDK**: the provider resolves to ``openai``,
+       the OpenAI-compatible *chat-completions* client that local
+       servers (Ollama, vLLM, llama.cpp, …) implement — unless an
+       explicit ``--provider`` (strongest intent) or a config
+       ``provider: openai`` / ``anthropic`` pin (local-compatible wire
+       format) names the client.  A hosted pin (``cerebras``, …) is
+       demoted, never pointed at localhost.
+    2. **An explicit ``-m`` model selects:** a name in the hosted
+       catalog → its hosting provider unless ``--provider`` is explicit
+       (a conflicting config provider loses; the run reports which
+       provider hosts the model, without dwelling on the pin it
+       overrode; a pinned *remote* base_url stays
+       the destination — a proxy); a pinned *local* base_url →
+       that server (local deployments may reuse a hosted model's name);
+       unknown name → the pinned endpoint/provider, or the local server
+       when neither was explicitly selected.
+    3. **A pinned model (config / env) selects** the same way: hosted
+       names auto-select their provider (model selection is never
+       silently ignored), unknown names keep a provider pin when one
+       is set (a proxy), else go to the local server.
+    4. **No model anywhere:** the provider chain's default model
+       (``PROVIDER_DEFAULT_MODELS``), provider defaulting to
+       ``anthropic`` (legacy behaviour).
+
+    ``cli_base_url`` overrides the configured endpoint verbatim. A pinned
+    endpoint is retained with ``--local``; host/port build the fallback
+    destination only when no endpoint is selected. An empty CLI URL clears
+    an inherited endpoint pin.
+
+    Raises:
+        ValueError: a local destination is forced (``--local`` or a
+            local ``base_url`` pin) but no model name is available, or online
+            mode conflicts with local settings / requires local fallback.
+    """
+    cfg_prov = (config_provider or "").strip().lower() or None
+    base_url = cli_base_url if cli_base_url is not None else config_base_url
+    cfg_base = (base_url or "").strip() or None
+    cli_provider = (cli_provider or "").strip().lower() or None
+    cfg_model = (
+        config_model.strip()
+        if isinstance(config_model, str) and config_model.strip()
+        else None
+    )
+
+    if cli_online:
+        if cli_local:
+            raise ValueError("--online cannot be combined with --local.")
+        local_model = None
+        if cfg_base and _looks_local_base_url(cfg_base):
+            if cli_base_url is not None:
+                raise ValueError(
+                    "--online cannot use a local --base-url. "
+                    "Use a remote endpoint or omit --online."
+                )
+            # An explicit online request outranks an inherited local endpoint.
+            cfg_base = None
+
+    def _local_provider() -> str:
+        # Local wire format: an explicit --provider CLI pin is always
+        # honoured (strongest intent — e.g. a proxy speaking that
+        # provider's shapes); a config-file pin of a local-compatible
+        # shape (openai: chat completions / anthropic: Anthropic-shaped
+        # local servers) picks the wire format; every other pin
+        # (hosted provider SDKs included) is demoted to the
+        # OpenAI-compatible chat-completions client.
+        if cli_provider:
+            return cli_provider
+        return cfg_prov if cfg_prov in ("openai", "anthropic") else "openai"
+
+    def _local_dest(model: str, prefer_pin: bool) -> tuple[str, str, str]:
+        if cli_online:
+            raise ValueError(
+                f"Unknown online model {model!r}: local fallback is disabled "
+                "by --online (-o). Check the model name or specify "
+                "--provider NAME / a remote --base-url for an unlisted model."
+            )
+        base = (
+            cfg_base
+            if (prefer_pin and cfg_base)
+            else _local_base_url(local_host, local_port)
+        )
+        return _local_provider(), model, base
+
+    def _unresolved_local_dest(
+        model: str, prefer_pin: bool = False,
+    ) -> tuple[str, str, str]:
+        target = _local_dest(model, prefer_pin=prefer_pin)
+        if confirm_local_fallback is not None:
+            if not confirm_local_fallback(model, target[2]):
+                raise ValueError(
+                    f"Unresolved model {model!r}: local fallback cancelled. "
+                    "Check the model name, use --local for intentional local "
+                    "use, or select a provider/endpoint for an unlisted model."
+                )
+        return target
+
+    # ── 1. Forced local ──────────────────────────────────
+    if cli_local:
+        model = model_name or local_model or cfg_model
+        if not model:
+            raise ValueError(
+                "--local requires a model: set the LOCAL_MODEL "
+                "environment variable, add a 'model:' key to your "
+                ".agent / agent_config.yaml, or pass -m NAME."
+            )
+        return _local_dest(model, prefer_pin=bool(cfg_base))
+    if cfg_base and _looks_local_base_url(cfg_base):
+        # A pinned local endpoint is always the destination (a local
+        # deployment may reuse a hosted model's name — the pin wins
+        # over catalog auto-detection).
+        model = model_name or local_model or cfg_model
+        if not model:
+            raise ValueError(
+                f"The pinned base_url ({cfg_base}) is a local "
+                "endpoint and needs a model: set LOCAL_MODEL, add a "
+                "'model:' key to your .agent / agent_config.yaml, or "
+                "pass -m NAME."
+            )
+        explicit_local_intent = (
+            cli_provider or cli_base_url or (local_model and not model_name)
+        )
+        if not explicit_local_intent and model not in _online_models():
+            return _unresolved_local_dest(model, prefer_pin=True)
+        return _local_dest(model, prefer_pin=True)
+    if local_model and not model_name:
+        # LOCAL_MODEL env auto-enables local mode (an explicit -m is
+        # handled below and always wins; -o disarms this in main()).
+        return _local_dest(local_model, prefer_pin=cli_base_url is not None)
+
+    # ── 2. Explicit -m model ──────────────────────────
+    if model_name:
+        hosting = cli_provider or _online_models().get(model_name)
+        if hosting:
+            pinned = cli_provider or cfg_prov
+            if pinned and pinned != hosting:
+                # A concrete model is more specific than a provider
+                # pin: the model selects its provider.  Saying *which*
+                # provider serves the model is the useful half — the
+                # user learns where their request is really going.
+                # Naming the pin that lost is noise: a stale
+                # ``provider:`` entry being outranked by a model choice
+                # is the expected outcome, not something to warn about,
+                # and the loser has no bearing on the run.
+                safe_console_print(
+                    f"Model {model_name!r} is hosted by {hosting!r} — "
+                    f"using {hosting!r}.",
+                    style="info",
+                )
+            return hosting, model_name, (
+                cfg_base
+                if (cfg_base and not _looks_local_base_url(cfg_base))
+                else None
+            )
+        # An explicit endpoint may serve models absent from our catalog.
+        if cfg_base:
+            return cfg_prov or "openai", model_name, cfg_base
+        # Unknown model without an endpoint: generic local server.
+        return _unresolved_local_dest(model_name)
+
+    # ── 3. Pinned model (config / env) ─────────────────────
+    if cfg_model:
+        hosting = cli_provider or _online_models().get(cfg_model)
+        if hosting:
+            pinned = cli_provider or cfg_prov
+            if pinned and pinned != hosting:
+                # Same info-only report as the ``-m`` path.
+                safe_console_print(
+                    f"Model {cfg_model!r} is hosted by {hosting!r} — "
+                    f"using {hosting!r}.",
+                    style="info",
+                )
+            return hosting, cfg_model, cfg_base
+        # Unknown name: a provider pin (e.g. a proxy) is honoured as
+        # written; otherwise the local server (round-tripping the name
+        # to a default hosted provider would only 400).
+        pinned = cli_provider or cfg_prov
+        if pinned:
+            return pinned, cfg_model, (
+                cfg_base
+                if (cfg_base and not _looks_local_base_url(cfg_base))
+                else None
+            )
+        if cfg_base:
+            return "openai", cfg_model, cfg_base
+        return _unresolved_local_dest(cfg_model)
+
+    # ── 4. No model anywhere: provider chain + default model ────
+    provider = cli_provider or cfg_prov or "anthropic"
+    return provider, PROVIDER_DEFAULT_MODELS.get(
+        provider, "claude-opus-4-6"
+    ), (
+        cfg_base
+        if (cfg_base and not _looks_local_base_url(cfg_base))
+        else None
+    )
+
 
 
 # ── Message helpers ──────────────────────────────────────────────────
@@ -276,54 +597,6 @@ def _find_latest_completion(context, scan_limit=5):
     return None
 
 
-#: Line prefixes the agent is trained to emit as turn scaffolding.
-#: None of these can be a real commit message, so they are skipped
-#: when falling back to a plain-line extraction.
-_COMMIT_MSG_SKIP_PREFIXES = (
-    "detailed thoughts",
-    "task:",
-    "end conditions:",
-    "worklog:",
-    "feedback:",
-    "command:",
-)
-
-
-def _extract_commit_message(text):
-    """Extract a commit message from the model's raw reply.
-
-    The agent is trained to open every turn with scaffolding such as
-    ``Detailed thoughts and Plans: …``, so the first raw line is almost
-    never the commit message — this once produced a real commit titled
-    "Detailed thoughts and Plans: Provide a concise git commit
-    message…", permanently poisoning the repo's history.
-
-    Extraction order:
-    1. First 5-backtick fenced block (what the prompt requests).
-    2. First 3-backtick fenced block (common model habit).
-    3. First non-empty line that isn't recognised scaffolding
-       (``Detailed thoughts``, ``Task:``, ``Worklog:``, …).
-
-    Returns the single-line message, or None if nothing usable found.
-    """
-    for fence in ("`" * 5, "`" * 3):
-        match = re.search(
-            re.escape(fence) + r"([\s\S]*?)" + re.escape(fence), text
-        )
-        if match:
-            block = match.group(1).strip()
-            if block:
-                return block.split("\n")[0].strip() or None
-    for line in text.split("\n"):
-        stripped = line.strip().strip("`").strip()
-        if not stripped:
-            continue
-        if stripped.lower().startswith(_COMMIT_MSG_SKIP_PREFIXES):
-            continue
-        return stripped
-    return None
-
-
 #: Reminder injected (at most once per incident) when a model response
 #: contains neither a command nor an end_session command — an almost
 #: certainly unintended session end.  It explains both output
@@ -340,7 +613,7 @@ NO_OUTPUT_REMINDER = (
     "2. To intentionally finish the task, respond with the explicit "
     "end_session command as the ONLY command in that response, with "
     "the completion note in the 5-backtick payload block:\n"
-    "Command: end_session\n"
+    'Command: end_session --description "Finish the session"\n'
     f"`````\n"
     "Completion: <description of what you accomplished>\n"
     "Success: True or False\n"
@@ -497,6 +770,8 @@ PLANNING_REQUEST_RE = re.compile(
 #: shell to read-only inspection, since a hard block would also kill
 #: the exploration this mode exists for.
 PLANNING_MODE_BLOCKED_COMMANDS = frozenset({
+    # Persistent backend selection
+    "set_default_model",
     # File mutation
     "write_file",
     "append_to_file",
@@ -546,7 +821,7 @@ PLANNING_MODE_DIRECTIVE = (
     "2. State-changing commands are BLOCKED in this mode and will "
     "return a BLOCKED notice if attempted: write_file, append_to_file, "
     "find_and_replace, the code-manipulation commands, create_image, "
-    "note, run_agent, browse_click/browse_type/browse_js, mcp_call.\n"
+    "note, set_default_model, run_agent, browse_click/browse_type/browse_js, mcp_call.\n"
     "3. Write your full plan as visible text in your 'Detailed thoughts "
     "and Plans' section: the exact files to change and what changes in "
     "each, the order of steps, how to verify the result, and any risks "
@@ -555,7 +830,7 @@ PLANNING_MODE_DIRECTIVE = (
     "is finished only after the approved plan has been executed.\n"
     "5. When your plan is ready, ask to continue by issuing exactly "
     "this single command as the last line of your response:\n"
-    "Command: request_approval\n"
+    'Command: request_approval --description "Request plan approval"\n'
     "The user then reads your plan in the terminal and either approves "
     "it (planning mode turns off; execute the approved plan) or sends "
     "feedback back (revise the plan and ask for approval again).\n"
@@ -668,6 +943,22 @@ TASK_HEADER = "=== Task ==="
 #: Header line identifying a tool-results user message.
 TOOL_RESULTS_HEADER = "=== Tool Results ==="
 
+# Older custom and saved prompts may predate command descriptions.
+_COMMAND_DESCRIPTION_GUIDANCE = (
+    'For every Command: line, put --description "Short action" immediately '
+    'after the command name, before tool arguments.\n'
+    'Use a brief, accurate action phrase (about 3–8 words), without embedded '
+    'double quotes or secrets. The execution display uses it as the command '
+    'label; it is not passed to the tool.'
+)
+
+
+def _with_command_description_guidance(prompt):
+    if _COMMAND_DESCRIPTION_GUIDANCE in prompt:
+        return prompt
+    return prompt + "\n\n" + _COMMAND_DESCRIPTION_GUIDANCE
+
+
 #: Example opening turn appended to the first user message of every new
 #: session.  Written exactly as the agent would write it, it acts as a
 #: few-shot anchor: before planning, explore the directory structure.
@@ -683,7 +974,7 @@ EXAMPLE_FIRST_RESPONSE = (
     "should explore the directory structure to understand what I am "
     "working with.\n"
     "\n"
-    'Command: run_console_command "tree -L 2"'
+    'Command: run_console_command --description "Inspect project structure" "tree -L 2"'
 )
 
 
@@ -759,7 +1050,8 @@ class Agent:
     def __init__(self, configuration_name, task, compute_budget=2.0, context=None,
                  local_model=None, local_port=8000, local_host="localhost",
                  session_id=None, model=None, provider=None,
-                 planning_mode=False, effort=None):
+                 planning_mode=False, effort=None, cli_local=False, base_url=None,
+                 preserve_reasoning=None, cli_online=False, show_commands=False):
         """Initialize the Agent.
 
         Args:
@@ -767,20 +1059,35 @@ class Agent:
             task: The task to be performed
             compute_budget: Maximum allowed cost in dollars
             context: Optional list of previous conversation messages
-            local_model: If set, use a local Anthropic-compatible API with this model name
+            local_model: If set, use a local OpenAI-compatible API with
+                   this model name
             local_port: Port for the local API server (default 8000)
             local_host: Hostname for the local API server (default "localhost")
             session_id: Optional session ID for saving/restoring context
-            model: Explicit model name.  Online models are auto-detected
-                   (no -o needed).  Unknown names are treated as local.
+            model: Explicit model name.  Hosted models auto-select their
+                   provider (no -o needed); a name no provider hosts is
+                   treated as local.  Full ruleset:
+                   :func:`resolve_backend_target`.
             provider: Explicit provider name (e.g. ``"cerebras"``,
-                   ``"openai"``).  Highest-priority provider override;
-                   falls back to the ``.agent`` file, then the YAML
+                   ``"openai"``).  Highest-priority provider choice; a
+                   ``-m`` model hosted elsewhere selects its own
+                   provider instead (the run reports its hosting
+                   provider).  Falls back to the ``.agent`` file, then
+                   env, then the YAML
                    config, then ``"anthropic"``.
+            cli_local: True when the run was started with an explicit
+                   ``--local`` flag: the local destination is forced
+                   even when a config pin names a hosted model (a
+                   local deployment may reuse a hosted model's name).
+            cli_online: Disable local fallback and ignore inherited local
+                   endpoints and LOCAL_MODEL (CLI ``--online``).
             planning_mode: If True, start in PLANNING MODE — the agent
                    may only explore (read-only commands) and write a
                    plan; state-changing commands are blocked until the
                    user approves continuation at the terminal.
+            preserve_reasoning: Opt-in generic/local reasoning replay. None
+                   defaults off for new sessions and restores the saved setting
+                   on resume; explicit True/False overrides saved state.
             effort: Optional reasoning/thinking effort (``none``,
                    ``low``, ``medium``, ``high``, ``xhigh``, ``max`` plus
                    ``parse_effort`` aliases).  ``None`` keeps whatever the
@@ -793,6 +1100,10 @@ class Agent:
 
         # Session management
         self.session_id = session_id or generate_session_id()
+        self._stats_enabled = True
+        self._stats_tracker = None
+        self._stats_task_id = None
+        self._stats_interrupted = False
         self.working_dir = os.getcwd()
 
         # Load configuration
@@ -804,61 +1115,48 @@ class Agent:
         # (``--provider`` / ``--model``) override it.
         agent_cfg = load_agent_config()
 
-        # Determine provider.  Priority:
-        #   CLI --provider > .agent (project > home > AGENT_MODEL_PROVIDER
-        #   env) > YAML > "anthropic".  ``agent_cfg`` already folds the
-        #   AGENT_* env vars in as its lowest layer, so no separate env
-        #   read is needed here.
-        provider = (
-            provider
-            or agent_cfg.get("provider")
-            or configuration.get("provider")
-            or "anthropic"
+        # ── Resolve backend target ─────────────────────────────
+        # Provider / model / destination in one shared decision point
+        # (resolve_backend_target — shared with agent-commit):
+        #
+        # * a hosted model selects its own provider unless explicitly
+        #   overridden by --provider, so model
+        #   selection is never silently ignored (no stale static model
+        #   maps, no config-pinned model phoning the default provider);
+        # * local traffic (a ``--local`` flag, the LOCAL_MODEL env var,
+        #   a local ``base_url`` pin, or a model name no provider
+        #   hosts) always goes to the OpenAI-compatible
+        #   *chat-completions* client at ``http://host:port/v1`` — a
+        #   pinned hosted provider (e.g. ``provider: cerebras``) is
+        #   demoted, never pointed at the local machine;
+        # * a pinned ``base_url`` is always the destination (a local
+        #   pin forces local mode unless --online; a remote one is a proxy).
+        provider, model, base_url = resolve_backend_target(
+            confirm_local_fallback=confirm_unresolved_model,
+            model_name=model,
+            local_model=local_model,
+            local_host=local_host,
+            local_port=local_port,
+            cli_local=cli_local,
+            cli_online=cli_online,
+            cli_provider=provider,
+            cli_base_url=base_url,
+            config_provider=(
+                agent_cfg.get("provider")
+                or configuration.get("provider")
+            ),
+            config_model=(
+                agent_cfg.get("model")
+                or configuration.get("model")
+            ),
+            # An empty URL deliberately clears lower-priority endpoint pins.
+            config_base_url=agent_cfg.get(
+                "base_url", configuration.get("base_url")
+            ),
         )
-
-        # Base URL from the ``.agent`` file or the YAML config.  Local
-        # mode (below) overrides both.
-        base_url = (
-            agent_cfg.get("base_url")
-            or configuration.get("base_url")
-            or None
-        )
-
-        # Provider-specific default models (used when no model is given).
-        provider_defaults = {
-            "anthropic": "claude-opus-4-6",
-            "openai": "gpt-5.3-codex",
-            "gemini": "gemini-3.1-pro-preview",
-            "kimi": "kimi-k3",
-            "deepseek": "deepseek-v4-pro",
-            "cerebras": "qwen-3.8-27b",
-        }
-
-        # ── Resolve model and provider ──────────────────────────────
-        # Priority: explicit -m flag > local_model (env/flag) > .agent
-        # model > AGENT_MODEL env > provider default.
-        if model is not None:
-            # Explicit model via -m: auto-detect online vs local.  A
-            # known online model keeps the resolved provider; an unknown
-            # name is treated as local (keeps the current provider and
-            # points at the local server).
-            detected_provider, local_base_url = resolve_model(
-                model, local_host, local_port
-            )
-            self.model_name = model
-            if detected_provider is not None:
-                provider = detected_provider
-            else:
-                base_url = local_base_url
-        elif local_model:
-            self.model_name = local_model
-            base_url = f"http://{_format_host_for_url(local_host)}:{local_port}"
-        elif agent_cfg.get("model"):
-            self.model_name = agent_cfg["model"]
-        elif os.environ.get("AGENT_MODEL"):
-            self.model_name = os.environ["AGENT_MODEL"]
-        else:
-            self.model_name = provider_defaults.get(provider, "claude-opus-4-6")
+        self.model_name = model
+        self.provider = provider
+        self.base_url = base_url
 
         # Temperature: ``.agent`` > YAML > backend default.  If neither
         # specifies one, each backend uses its own default (1.0 for most
@@ -894,17 +1192,24 @@ class Agent:
         if effort is not None:
             backend_kwargs["reasoning_effort"] = effort
 
+        # Local replay is opt-in. None permits a saved session to restore it;
+        # an explicit CLI True/False overrides the saved value.
+        self._preserve_reasoning_override = preserve_reasoning
+        self.preserve_reasoning = bool(preserve_reasoning)
+        backend_kwargs["preserve_reasoning"] = self.preserve_reasoning
+
         # Loop detection: a shared detector wrapped around the stream
         # handler sees every visible token of every generation and can
         # abort a runaway (looping) generation mid-stream.  See
         # agents/loop_detector.py.
+        self.show_commands = show_commands
         self.loop_detector = LoopDetector()
         self.client = create_backend(
             provider,
             model=self.model_name,
             base_url=base_url,
             stream_handler=LoopGuardedStreamHandler(
-                RichStreamHandler(), self.loop_detector
+                RichStreamHandler(show_commands=show_commands), self.loop_detector
             ),
             **backend_kwargs,
         )
@@ -982,6 +1287,23 @@ class Agent:
                      self.client.context_window_size,
                      planning_mode=self.planning_mode)
 
+    def _start_stats(self, resume=False):
+        """Attach fresh-call accounting after optional session restoration."""
+        if not getattr(self, "_stats_enabled", False):
+            return
+        try:
+            from .stats import TaskTracker
+            self._stats_tracker = TaskTracker(
+                self.session_id, self._stats_task_id, resume=resume)
+            self._stats_task_id = self._stats_tracker.task_id
+            self.client.usage_callback = self._stats_tracker.record_usage
+        except Exception:
+            logging.warning("Could not start agent statistics", exc_info=True)
+
+    def _stats_update(self, method, *args):
+        from .stats import safely
+        safely(getattr(self, "_stats_tracker", None), method, *args)
+
     def _register_summarize_backend(self):
         """Wire the agent's LLM backend into the tools summarize module.
 
@@ -1020,6 +1342,11 @@ class Agent:
         self._agent_pool = AgentPool()
         self._agent_pool.model = self.model_name
         self._agent_pool.effort = self.reasoning_effort
+        self._agent_pool.preserve_reasoning = self.preserve_reasoning
+        # Propagate the resolved target, not a hostname-based guess about
+        # whether it is local. LAN servers and proxies need the exact URL.
+        self._agent_pool.provider = self.provider
+        self._agent_pool.base_url = self.base_url
         _register_pool(self._agent_pool)
 
     def _seed_first_turn(self):
@@ -1030,17 +1357,19 @@ class Agent:
         On resume this is a no-op — the seed is part of the saved
         context and must not be duplicated.
         """
-        from .tools.functions import run_console_command
-        from .ui import safe_console_print
-
-        # Display the example assistant response to the user
-        safe_console_print("\n" + EXAMPLE_FIRST_RESPONSE + "\n", style="stream")
+        # Display the seed using the same rules as model-generated commands.
+        print_command_stream_text(
+            "\n" + EXAMPLE_FIRST_RESPONSE, show_commands=self.show_commands,
+        )
 
         # Append the example assistant response
         self.context.append(_form_message("assistant", EXAMPLE_FIRST_RESPONSE))
 
         # Execute the tree command for real
-        tree_output = run_console_command("tree -L 2")
+        tree_output, _ = process_content(
+            EXAMPLE_FIRST_RESPONSE, on_command_status=print_command_status,
+            show_commands=self.show_commands,
+        )
         framed = build_tool_results_message(tree_output)
         self.context.append(_form_message("user", framed))
 
@@ -1140,8 +1469,12 @@ class Agent:
         # simply failed to emit content, usually because it wrote its
         # commands into a reasoning block.  Feed the failure back so it
         # can retry; only give up after several consecutive blanks.
+        self.client.last_reasoning_context = {}
         try:
-            response = self.client.generate_response(self.system_prompt, self.context)
+            prompt = self.system_prompt
+            if not free_form:
+                prompt = _with_command_description_guidance(prompt)
+            response = self.client.generate_response(prompt, self.context)
         except EmptyResponseError:
             self._empty_response_count += 1
             if self._empty_response_count >= 3:
@@ -1190,6 +1523,8 @@ class Agent:
                 ) from e
             self.context.append(_form_message("user", LOOP_BREAK_FEEDBACK))
             return True
+        reasoning_context = getattr(self.client, "last_reasoning_context", {})
+        self.client.last_reasoning_context = {}
         self._empty_response_count = 0
         # A generation that completed (not aborted mid-stream) re-arms the
         # loop-termination budget.
@@ -1239,7 +1574,7 @@ class Agent:
 
         if response_length > filtered_length:
             clipped = response_length - filtered_length
-            print_clipped(clipped, response)
+            print_clipped(clipped, response, show_commands=self.show_commands)
 
         # Anti-looping check: detect if the LLM produced the exact same output twice in a row
         if not free_form and self._last_assistant_response is not None and response == self._last_assistant_response:
@@ -1268,7 +1603,7 @@ class Agent:
         # clean end_session ending is extractable from the context, and
         # free-form turns (budget wrap-up, summaries) are stored as the
         # model wrote them.
-        self._append_assistant(context_response, turn_reasoning)
+        self._append_assistant(context_response, turn_reasoning, reasoning_context)
         self._last_assistant_response = response
         self._loop_count = 0
 
@@ -1280,6 +1615,8 @@ class Agent:
 
         command_response, image_media_tuple_array = process_content(
             response,
+            on_command_status=print_command_status,
+            show_commands=self.show_commands,
             blocked_commands=(PLANNING_MODE_BLOCKED_COMMANDS
                               if self.planning_mode else None),
         )
@@ -1453,15 +1790,21 @@ class Agent:
             The user's feedback text, or ``None`` if the user chose to
             exit (Ctrl+C in feedback mode).
         """
+        self._stats_interrupted = True
+        self._stats_update("interrupt")
         if partial_response:
             # No reasoning is attached: an interrupted stream never
             # commits its thinking, and the previous turn's was already
             # consumed when that turn was appended.
             self._append_assistant(partial_response)
         print_interrupt_feedback()
-        return get_user_feedback()
+        feedback = get_user_feedback()
+        if feedback is not None:
+            self._stats_interrupted = False
+            self._stats_update("finish", "unfinished")
+        return feedback
 
-    def _append_assistant(self, text, reasoning=None):
+    def _append_assistant(self, text, reasoning=None, reasoning_context=None):
         """Append an assistant turn to the context, optionally with its
         reasoning.
 
@@ -1486,6 +1829,8 @@ class Agent:
         msg = _form_message("assistant", text)
         if isinstance(reasoning, str) and reasoning:
             msg["reasoning"] = reasoning
+        if isinstance(reasoning_context, dict) and reasoning_context:
+            msg["reasoning_context"] = reasoning_context
         self.context.append(msg)
 
     def run(self):
@@ -1562,8 +1907,7 @@ class Agent:
                     signal.signal(signal.SIGINT, original_sigint)
                     feedback = self._enter_feedback_mode(ir.partial_text)
                     if feedback is None:
-                        print_interrupted()
-                        break
+                        raise KeyboardInterrupt
                     self.context.append(_form_message("user", feedback))
                     running = True
                     continue
@@ -1575,8 +1919,7 @@ class Agent:
                     signal.signal(signal.SIGINT, original_sigint)
                     feedback = self._enter_feedback_mode()
                     if feedback is None:
-                        print_interrupted()
-                        break
+                        raise KeyboardInterrupt
                     self.context.append(_form_message("user", feedback))
                     running = True
                     continue
@@ -1584,26 +1927,34 @@ class Agent:
                 # Restore default handler while checking flags / feedback
                 signal.signal(signal.SIGINT, original_sigint)
 
-                if self.client.cost > self.compute_budget:
-                    self._run_budget_wrap_up()
-                    break
-
                 # First Ctrl+C was pressed — iteration finished normally,
                 # now pause for user feedback.
                 if self._interrupt_requested:
                     self._interrupt_requested = False
                     feedback = self._enter_feedback_mode()
                     if feedback is None:
-                        print_interrupted()
-                        break
+                        raise KeyboardInterrupt
                     self.context.append(_form_message("user", feedback))
                     running = True
 
+                # A requested pause takes precedence over automatic wrap-up:
+                # let the user provide feedback (or exit without more calls).
+                # Continuing does not waive the session's budget limit.
+                if self.client.cost > self.compute_budget:
+                    self._run_budget_wrap_up()
+                    break
+
+        except (KeyboardInterrupt, InterruptedResponse):
+            # Interruptions outside the iteration handlers (feedback, budget
+            # wrap-up, etc.) belong to run_agent's best-effort recovery path.
+            raise
         except Exception as e:
             print_error(e, traceback.format_exc())
         finally:
             signal.signal(signal.SIGINT, original_sigint)
 
+    def print_final_summary(self):
+        """Render completion only after all session finalization is done."""
         # Print final summary + whole-task metrics (output rate and
         # estimated cost-per-hour are None when no generation completed,
         # which the panel renders as an unmeasured "—" rate / no line).
@@ -1646,11 +1997,10 @@ class Agent:
         self.context.append(_form_message("user", BUDGET_WRAPUP_PROMPT))
         try:
             self._iterate(free_form=True)
-        except KeyboardInterrupt:
-            # Ctrl+C during the final turn: stop now; the session still
-            # ends through the normal post-run pipeline.
-            print_interrupted()
-            return
+        except (KeyboardInterrupt, InterruptedResponse):
+            # Stop immediately; run_agent records the interruption and saves
+            # context without running episode or commit finalization.
+            raise
         except Exception as e:
             # A failed wrap-up (loop guard, repeated blank turns, …)
             # must not crash an otherwise-finished session.
@@ -1682,6 +2032,8 @@ class Agent:
         self.context.append(_form_message("user", feedback))
         try:
             self._iterate(free_form=True)
+        except (KeyboardInterrupt, InterruptedResponse):
+            raise
         except Exception as e:
             logging.warning("Episode-summary iteration failed: %s", e)
             return None
@@ -1690,43 +2042,28 @@ class Agent:
                 return msg["content"][0]["text"].strip()
         return None
 
-    def request_commit_message(self) -> str | None:
-        """Ask the LLM for a git commit message.
-
-        Appends a feedback message requesting a commit message and
-        runs one more iteration.
-
-        Returns the commit message string, or None if budget was
-        exhausted or no message was produced.
-        """
+    def request_commit_message(self, diff: str = "", files: list[str] | None = None) -> str | None:
+        """Review staged changes using the running agent's conversation."""
         if self.client.cost > self.compute_budget:
             return None
-        fence = "`" * 5
-        feedback = (
-            "Feedback: Your work has changed files in the repository. "
-            "Please provide a concise git commit message on a single "
-            "line, wrapped in five backticks on their own lines like "
-            f"this:\n{fence}\nyour commit message here\n{fence}\n"
-            "Do not include any other content or commands — no Task, "
-            "Worklog, or Detailed thoughts lines, just the fenced "
-            "commit message."
-        )
-        self.context.append(_form_message("user", feedback))
-        try:
+
+        def generate(prompt):
+            self.context.append(_form_message("user", prompt))
+            response_start = len(self.context)
             self._iterate(free_form=True)
+            # Never mistake an older assistant turn for a fresh message.
+            for msg in reversed(self.context[response_start:]):
+                if msg["role"] == "assistant":
+                    return msg["content"][0]["text"]
+            return None
+
+        try:
+            return review_commit_message(generate, diff, files or [])
+        except (KeyboardInterrupt, InterruptedResponse):
+            raise
         except Exception as e:
-            # A failure here (loop detection, retry exhaustion) must not
-            # crash the CLI after the session completed successfully.
             logging.warning("Commit-message iteration failed: %s", e)
             return None
-        # Extract the commit message from the last assistant response.
-        # The raw first line cannot be trusted (the model opens every
-        # turn with scaffolding), so use fenced-block extraction with a
-        # scaffolding-skipping fallback.
-        for msg in reversed(self.context):
-            if msg["role"] == "assistant":
-                return _extract_commit_message(msg["content"][0]["text"])
-        return None
 
     def save_context(self):
         """Save conversation context and token state to a JSON session file.
@@ -1758,6 +2095,8 @@ class Agent:
             # "Steps:" panel show the whole task across multiple
             # (resumed) legs, not just the last one.
             'iterations': self.iterations,
+            'preserve_reasoning': getattr(self, 'preserve_reasoning', False),
+            'stats_task_id': getattr(self, '_stats_task_id', None),
         }
         save_session(self.session_id, self.working_dir, state)
 
@@ -1770,6 +2109,13 @@ class Agent:
         sid = session_id or self.session_id
         data = load_session(sid)
 
+        if getattr(self, "_preserve_reasoning_override", None) is None:
+            self.preserve_reasoning = data.get("preserve_reasoning", False) is True
+        self.client.preserve_reasoning = getattr(self, "preserve_reasoning", False)
+        if getattr(self, "_agent_pool", None) is not None:
+            self._agent_pool.preserve_reasoning = self.client.preserve_reasoning
+        self.client.last_reasoning_context = {}
+        self._stats_task_id = data.get('stats_task_id')
         self.context = data['context']
         # Restore the original system prompt so the prompt cache
         # remains valid across resumed sessions.
@@ -1846,7 +2192,9 @@ class SessionNotFoundError(Exception):
 def run_agent(agent_definition, command, budget, save=True, restore=False,
               session_id=None, local_model=None, local_port=8000,
               local_host="localhost", nogit=False, model=None, provider=None,
-              planning_mode=False, effort=None):
+              planning_mode=False, effort=None, cli_local=False, base_url=None,
+              preserve_reasoning=None, cli_online=False, adopt_existing=False,
+              show_commands=False):
     """Create and run an agent, optionally restoring a previous session.
 
     Args:
@@ -1862,8 +2210,11 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
         local_port: Port for local API server
         local_host: Hostname for local API server (default "localhost")
         nogit: If True, skip git status check and auto-commit
+        show_commands: Show raw command directives, payloads, and live shell output.
+        adopt_existing: Explicit CLI consent to adopt existing changes.
+               Adds a fresh Git snapshot after any session restoration.
         model: Explicit model name.  Online models are auto-detected
-               (no -o needed).  Unknown names are treated as local.
+               (no -o needed).  Unknown names require confirmation before local fallback.
         provider: Explicit provider name (e.g. ``"cerebras"``).  Highest
                priority; falls back to the ``.agent`` file, then env,
                then the YAML config.
@@ -1874,6 +2225,11 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
         effort: Optional reasoning effort (see :class:`Agent`); ``None``
                keeps each backend's per-model default.  Propagated to
                sub-agents via :class:`AgentPool`.
+        base_url: Explicit endpoint override (CLI ``--base-url``); takes
+                  precedence over configuration and is used verbatim.
+        cli_online: Disable local fallback (CLI ``--online``).
+        cli_local: True when started with an explicit ``--local`` flag
+               (see :class:`Agent`).
 
     Returns:
         tuple: (completion_text, success_bool, session_id)
@@ -1900,113 +2256,193 @@ def run_agent(agent_definition, command, budget, save=True, restore=False,
                   local_model=local_model, local_port=local_port,
                   local_host=local_host, session_id=effective_sid,
                   model=model, provider=provider,
-                  planning_mode=planning_mode, effort=effort)
+                  planning_mode=planning_mode, effort=effort,
+                  cli_local=cli_local, cli_online=cli_online, base_url=base_url,
+                  preserve_reasoning=preserve_reasoning,
+                  show_commands=show_commands)
 
-    if restore and restore_sid:
-        agent.load_context(restore_sid)
-        if planning_mode and not agent.planning_mode:
-            # The saved session's flag is authoritative on resume.
-            safe_console_print(
-                "  Note: -p is ignored when resuming — this saved "
-                "session is not in planning mode.",
-                style="muted",
-            )
-    else:
-        # Seed new sessions with a real first turn: explore directory.
-        agent._seed_first_turn()
-
-    agent.run()
-    # The completion block is not guaranteed to sit at context[-2]:
-    # if the agent's final reply ends with a Worklog line or a trailing
-    # Command, the loop runs one more iteration and the completion
-    # slides one message earlier.  Scan recent assistant messages
-    # newest-to-oldest so a correctly written completion is never
-    # reported as a failure merely because of its position.
-    completion_result = _find_latest_completion(agent.context)
-
-    completion = completion_result.text if completion_result else "Error"
-    success = completion_result.success if completion_result else False
-
-    if save:
-        agent.save_context()
-
-    # ── Episode memory ──────────────────────────────────────────────
-    # Prompt the agent for a short episode summary, store it, then
-    # squash old episodes if the threshold has been reached.
+    # Never overwrite a saved session if restoration was interrupted midway.
+    context_ready = not (restore and restore_sid)
     try:
-        episode_summary = agent._request_episode_summary()
-        if episode_summary:
-            add_episode(episode_summary, session_id=agent.session_id)
-
-            # After storing, check if we need to squash old episodes.
-            if get_episode_count() >= EPISODES_BEFORE_SQUASH:
-                squash_prompt = read_configuration("memory.yaml").get(
-                    "squash_prompt",
-                    "Compress these episode summaries into one concise paragraph.",
-                )
-
-                def _squash(input_text: str) -> str:
-                    # One-shot side channel on the shared client (same
-                    # reasoning as the summarize wrapper above): restore
-                    # the main conversation's display token tracking when
-                    # done — cost/call_count still accumulate.
-                    saved = (agent.client.last_input_tokens,
-                             agent.client.last_output_tokens,
-                             agent.client.last_total_context_tokens)
-                    try:
-                        ctx = [_form_message("user",
-                                             squash_prompt + "\n\n"
-                                             + input_text)]
-                        return agent.client.generate_response(
-                            "You are a concise summarizer.", ctx
-                        )
-                    finally:
-                        (agent.client.last_input_tokens,
-                         agent.client.last_output_tokens,
-                         agent.client.last_total_context_tokens) = saved
-
-                squash_episodes(_squash)
-    except Exception as e:
-        logging.warning("Episode memory update failed: %s", e)
-
-    # Auto-commit if there are uncommitted changes and git is enabled
-    if not nogit and is_git_repo():
-        clean, _ = check_git_clean()
-        if not clean:
-            # Capture the file list up-front so the commit is not an
-            # unreviewable black box (risk: git add -A sweeps everything).
-            changed_files = get_all_changed_files()
-            commit_msg = agent.request_commit_message()
-            if commit_msg:
-                author_name = agent.model_name
-                author_email = f"agent@{platform.node()}"
-                ok, err = git_add_and_commit(commit_msg, author_name=author_name, author_email=author_email)
-                if ok:
-                    safe_console_print(f"  ⚡  Auto-committed: [green]{commit_msg}[/] [dim]by {author_name} <{author_email}>[/]", style="info")
-                    for changed in changed_files:
-                        safe_console_print(f"      {changed}", style="dim")
-                else:
-                    safe_console_print(f"  ⚠  Auto-commit failed: {err}", style="warning")
-                    safe_console_print("  ⚠  Uncommitted changes remain in the working tree.", style="warning")
-            else:
-                # The user must be told — a silent skip leaves dirty files
-                # they may never notice (e.g. budget exhausted, LLM down).
+        if restore and restore_sid:
+            agent.load_context(restore_sid)
+            context_ready = True
+            if planning_mode and not agent.planning_mode:
+                # The saved session's flag is authoritative on resume.
                 safe_console_print(
-                    "  ⚠  Uncommitted changes remain in the working tree "
-                    "(no commit message was generated).",
+                    "  Note: -p is ignored when resuming — this saved "
+                    "session is not in planning mode.",
                     style="warning",
                 )
+        if adopt_existing and not nogit:
+            agent.context.append(_form_message(
+                "user", build_adoption_context()))
+        agent._start_stats(resume=restore)
+        if not (restore and restore_sid):
+            # Seed new sessions with a real first turn: explore directory.
+            agent._seed_first_turn()
 
-    return completion, success, agent.session_id
+        completion_start = len(agent.context) if restore else 0
+        agent.run()
+        agent._stats_update("resume")  # Finalization is active work, even after a pause.
+        # The completion block is not guaranteed to sit at context[-2]:
+        # if the agent's final reply ends with a Worklog line or a trailing
+        # Command, the loop runs one more iteration and the completion
+        # slides one message earlier.  Scan recent assistant messages
+        # newest-to-oldest so a correctly written completion is never
+        # reported as a failure merely because of its position.
+        completion_result = _find_latest_completion(agent.context[completion_start:])
+
+        completion = completion_result.text if completion_result else "Error"
+        success = completion_result.success if completion_result else False
+
+        # ── Episode memory ──────────────────────────────────────────────
+        # Prompt the agent for a short episode summary, store it, then
+        # squash old episodes if the threshold has been reached.
+        try:
+            episode_summary = agent._request_episode_summary()
+            if episode_summary:
+                add_episode(episode_summary, session_id=agent.session_id)
+
+                # After storing, check if we need to squash old episodes.
+                if get_episode_count() >= EPISODES_BEFORE_SQUASH:
+                    squash_prompt = read_configuration("memory.yaml").get(
+                        "squash_prompt",
+                        "Compress these episode summaries into one concise paragraph.",
+                    )
+
+                    def _squash(input_text: str) -> str:
+                        # One-shot side channel on the shared client (same
+                        # reasoning as the summarize wrapper above): restore
+                        # the main conversation's display token tracking when
+                        # done — cost/call_count still accumulate.
+                        saved = (agent.client.last_input_tokens,
+                                 agent.client.last_output_tokens,
+                                 agent.client.last_total_context_tokens)
+                        try:
+                            ctx = [_form_message("user",
+                                                 squash_prompt + "\n\n"
+                                                 + input_text)]
+                            result = agent.client.generate_response(
+                                "You are a concise summarizer.", ctx
+                            )
+                            agent.client.record_step_metrics()
+                            return result
+                        finally:
+                            (agent.client.last_input_tokens,
+                             agent.client.last_output_tokens,
+                             agent.client.last_total_context_tokens) = saved
+
+                    squash_episodes(_squash)
+        except (KeyboardInterrupt, InterruptedResponse):
+            raise
+        except Exception as e:
+            logging.warning("Episode memory update failed: %s", e)
+
+        # Auto-commit if there are uncommitted changes and git is enabled
+        if not nogit and is_git_repo():
+            clean, _ = check_git_clean()
+            if not clean:
+                # Capture the file list up-front so the commit is not an
+                # unreviewable black box (risk: git add -A sweeps everything).
+                changed_files = get_all_changed_files()
+                try:
+                    result = review_and_commit(
+                        lambda diff, files: (
+                            agent.request_commit_message(diff, files), agent.model_name
+                        ),
+                        files=changed_files,
+                    )
+                    if result.message:
+                        print_warning(
+                            f"  ⚡  Auto-committed: {result.message} "
+                            f"by {result.model} <{result.email}>")
+                        for changed in result.files:
+                            print_warning(f"      {changed}")
+                except (KeyboardInterrupt, InterruptedResponse):
+                    raise
+                except Exception as exc:
+                    print_warning(f"  ⚠  Auto-commit failed: {exc}")
+                    print_warning(
+                        "  ⚠  Uncommitted changes remain in the working tree.",
+                    )
+
+        agent._stats_update(
+            "finish", "interrupted" if getattr(agent, "_stats_interrupted", False)
+            else ("successful" if success else "failed"))
+
+        # Persist and display the final totals, including episode memory,
+        # optional compression, and commit-message generation above.
+        if save:
+            agent.save_context()
+        agent.print_final_summary()
+
+        return completion, success, agent.session_id
+    except (KeyboardInterrupt, InterruptedResponse):
+        agent._stats_interrupted = True
+        # No episode/commit requests or display on this path. Each recovery
+        # operation is best-effort and independent: a second Ctrl-C (or an
+        # unavailable stats/session store) must not mask the original interrupt
+        # or prevent the other operation from being attempted.
+        try:
+            agent._stats_update("interrupt")
+        except (Exception, KeyboardInterrupt):
+            pass
+        if save and context_ready:
+            try:
+                agent.save_context()
+            except (Exception, KeyboardInterrupt):
+                pass
+        raise
+    except BaseException:
+        agent._stats_update("finish", "failed")
+        raise
 
 
-def main():
-    """Parse arguments and run the agent."""
+
+def main(argv=None):
+    """Handle interruptions across dispatch, startup, run, and cleanup."""
+    try:
+        try:
+            return _main(argv)
+        finally:
+            # Close while Python and Playwright are still fully alive, rather
+            # than relying on interpreter teardown. Do not start a browser.
+            browser_module = sys.modules.get(__package__ + ".tools.web_browser")
+            if browser_module is not None:
+                try:
+                    browser_module.close_browser(raise_on_interrupt=True)
+                except (KeyboardInterrupt, InterruptedResponse):
+                    raise
+                except Exception:
+                    pass
+    except (KeyboardInterrupt, InterruptedResponse):
+        # Reporting is best-effort too, including another Ctrl-C while writing.
+        try:
+            print_interrupted()
+        except (Exception, KeyboardInterrupt):
+            pass
+        return 130
+
+
+def _main(argv=None):
+    """Dispatch configuration commands, or parse arguments and run the agent."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "stats":
+        from .cli.stats_cli import main as stats_main
+        return stats_main(argv[1:])
+    if argv and argv[0] == "model":
+        from .cli.models_cli import main as models_main
+        return models_main(argv[1:], default_scope="folder", prog="agent model")
     # Register signal handler here rather than at import time so that
     # importing this module as a library doesn't install a handler as a
     # side-effect.
     signal.signal(signal.SIGTERM, sigterm_handler)
-    parser = argparse.ArgumentParser(description="Autonomous AI agent")
+    parser = argparse.ArgumentParser(
+        description="Autonomous AI agent",
+        epilog="Configure defaults: agent model set MODEL [--global] [--provider NAME]. "
+               "See agent model --help for model management commands. Usage: agent stats [--global] [--verbose].",
+    )
     parser.add_argument(
         'command', type=str, nargs='?',
         help='A command string like "update my system".  Optional when '
@@ -2018,13 +2454,13 @@ def main():
                         help='Session ID to use or resume (max 10 alphanumeric chars)')
     local_group = parser.add_mutually_exclusive_group()
     local_group.add_argument('-l', '--local', action='store_true',
-                             help='Use a local Anthropic-compatible API (also enabled automatically when LOCAL_MODEL env var is set)')
+                             help='Use a local OpenAI-compatible API server (also enabled automatically when the LOCAL_MODEL env var is set)')
     local_group.add_argument('-o', '--online', action='store_true',
-                             help='Use the online model provider (ignores LOCAL_MODEL env var)')
+                             help='Use an online provider; disable local fallback and ignore LOCAL_MODEL and inherited local endpoints')
     parser.add_argument('-m', '--model', type=str, default=None,
                         help='Model to use. Online models are auto-detected '
-                             '(no -o needed). Unknown model names are treated '
-                             'as local.')
+                             '(no -o needed). Unknown model names require confirmation '
+                             'before local fallback; -o/--online disables fallback.')
     parser.add_argument('-P', '--provider', type=str, default=None,
                         help='Backend provider to use (e.g. anthropic, openai, '
                              'cerebras, gemini, kimi, deepseek, minimax). '
@@ -2038,12 +2474,24 @@ def main():
              'per-model default.  Can also be set via the effort key in '
              '.agent / agent_config.yaml or AGENT_EFFORT.',
     )
+    parser.add_argument(
+        '--preserve-reasoning', action=argparse.BooleanOptionalAction, default=None,
+        help='Replay reasoning_content in local/OpenAI-compatible assistant history '
+             '(experimental, for Strata; off by default). Saved on resume; '
+             '--no-preserve-reasoning explicitly disables local replay.',
+    )
+    parser.add_argument('--base-url', default=None,
+                        help='Exact API endpoint; overrides configured base_url '
+                             '(include /v1 for OpenAI-compatible servers)')
     parser.add_argument('--port', type=int, default=None,
                         help='Port for the local API server (default: LOCAL_LLM_PORT or 8000)')
     parser.add_argument('-H', '--host', type=str, default=None,
                         help='Hostname for the LLM API server (default: LOCAL_LLM_HOST or localhost)')
     parser.add_argument('-a', '--agent', type=str, default='basic_agent.yaml',
                         help='Agent definition YAML file (default: basic_agent.yaml)')
+    parser.add_argument('--show-commands', action='store_true',
+                        help='Show full command directives, payloads, and live output '
+                             'instead of only their descriptions')
     parser.add_argument('--nogit', action='store_true',
                         help='Disable git status check and auto-commit')
     parser.add_argument('-p', '--plan', action='store_true',
@@ -2054,10 +2502,11 @@ def main():
         '--list-models', nargs='?', const='__all__', default=None,
         metavar='PROVIDER',
         help="List available models and exit.  Optionally filter by "
-             "provider (e.g. --list-models anthropic).",
+             "provider (e.g. --list-models anthropic). "
+             "Use agent-models to discover and apply catalog updates.",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # --list-models: show table and exit (no git check, no agent startup).
     if args.list_models is not None:
@@ -2074,12 +2523,16 @@ def main():
     # .agent file; the notice keeps that state visible.
     report_home_config()
 
-    # Pre-flight: ensure git working tree is clean (unless --nogit)
+    # Pre-flight: require consent to include existing changes in auto-commit.
+    adopt_existing = False
     if not args.nogit and is_git_repo():
         clean, msg = check_git_clean()
         if not clean:
-            print_error(msg, None)
-            sys.exit(1)
+            if not confirm_dirty_repo(msg):
+                print_error("Cancelled. Commit or stash your changes, or use "
+                            "--nogit to disable automatic commits.", None)
+                sys.exit(1)
+            adopt_existing = True
 
     # Resolve --port default: CLI flag > LOCAL_LLM_PORT env var > 8000
     if args.port is None:
@@ -2121,20 +2574,21 @@ def main():
             backticks = '`' * 5
             command = command + "\n" + backticks + "\n" + piped_content + "\n" + backticks
 
-    # Resolve model selection:
-    # -m/--model takes highest priority — auto-detects online vs local
-    # -o/--online forces online (ignores LOCAL_MODEL)
-    # -l/--local forces local (requires LOCAL_MODEL)
-    # If neither -m nor -o nor -l, LOCAL_MODEL env var enables local mode.
+    # Resolve model selection (full ruleset in resolve_backend_target):
+    # -m/--model takes highest priority — a hosted model auto-selects
+    # its provider; implicit local fallback requires user confirmation
+    # -o/--online disables local fallback and ignores inherited local settings
+    # -l/--local forces the local server — the model may also come
+    #   from LOCAL_MODEL or a "model:" config pin (clean error if
+    #   nothing names one)
+    # With neither -m nor -o, the LOCAL_MODEL env var auto-enables
+    # local mode.
     model_arg = args.model
-    local_model = None
-    if model_arg is None and not args.online:
-        if args.local:
-            local_model = os.environ.get('LOCAL_MODEL')
-            if not local_model:
-                parser.error('--local requires the LOCAL_MODEL environment variable to be set')
-        else:
-            local_model = os.environ.get('LOCAL_MODEL')
+    local_model = (
+        os.environ.get('LOCAL_MODEL')
+        if model_arg is None and not args.online
+        else None
+    )
 
     try:
         completion, success, sid = run_agent(
@@ -2143,7 +2597,14 @@ def main():
             local_model=local_model, local_port=args.port,
             local_host=args.host, nogit=args.nogit,
             model=model_arg, provider=args.provider,
-            planning_mode=args.plan, effort=effort_arg)
+            planning_mode=args.plan, effort=effort_arg,
+            cli_local=args.local, cli_online=args.online, base_url=args.base_url,
+            preserve_reasoning=args.preserve_reasoning,
+            adopt_existing=adopt_existing, show_commands=args.show_commands)
+    except ValueError as e:
+        # Resolver model validation (e.g. --local with no model anywhere):
+        # a clean CLI error, not a traceback.
+        parser.error(str(e))
     except SessionNotFoundError as e:
         print(str(e), file=sys.stderr)
         sys.exit(1)
@@ -2158,4 +2619,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -117,18 +117,27 @@ agents/                          ← repo root
 - **`create_backend(provider, model=, base_url=, cache_step=, stream_handler=)`** — Lazy-imports the provider module on first use (honouring the base_url override), instantiates and returns the backend. Keeps startup fast and avoids hard SDK dependencies.
 - **`list_available_models(provider_filter=)`** — Aggregates `MODEL_PRICING` / `MODEL_CONTEXT_WINDOWS` / `MODEL_DISPLAY_NAMES` from every registered backend for `--list-models`.
 
+### Model discovery and catalog overlays
+
+- **`agents/model_catalog.py`** — Strict version-1 JSON schema, offline bundled/user metadata merging, cross-provider ownership validation, atomic explicit updates, and per-instance metadata application before backend initialization. User overlay: `~/.agents/model_catalog.json`, overridable with `AGENT_MODEL_CATALOG`. Backend class dictionaries remain unchanged; generic local OpenAI-compatible clients do not inherit hosted metadata.
+- **`agents/model_catalog.json`** — Reviewed, packaged OpenAI, Gemini, and Anthropic metadata with source URLs and verification dates; pricing/tiering, context/output limits, supported efforts, and sampling restrictions.
+- **`agents/model_discovery.py`** — Explicit model-list adapters for OpenAI, Anthropic, Cerebras, DeepSeek, Gemini, and Kimi. Fixed HTTPS destinations, no redirects, bounded responses/timeouts/pagination, no guessed pricing/capabilities. MiniMax remains import-only.
+- **`agents/cli/models_cli.py`** — `agent-model` (compatibility alias `agent-models`): `list [--provider NAME] [--table]`, `set-default MODEL` (alias `set`) with shared global/project selection options, `discover PROVIDER [--model ID] [--apply]`, and `import FILE [--apply]`. JSON listing by default, diagnostics stderr; catalog updates preview by default. Only explicit `set-default`/`set` writes default configuration, using `tools/default_model.py` shared validation and atomic persistence. No agent startup or inference calls.
+- **Integration** — `list_available_models()` overlays the same metadata consumed by backend instances. `_online_models()` refreshes from the offline catalog so explicit updates are visible without stale routing caches. OpenAI and Anthropic read per-model output/effort/temperature options and tier/cache-write pricing; Gemini uses its provider-specific caching and thinking controls. Metadata remains isolated per backend instance.
+- **Tests** — `tests/test_model_discovery.py` covers malformed catalogs, ownership collisions, atomic failures, adapter authentication/pagination, CLI preview/apply, metadata isolation, and Sol/Terra request/billing integration.
+
 ### `agents/backends/anthropic_backend.py` — Claude Provider
 
 - **`AnthropicBackend(LLMBackend)`** — Uses `anthropic` SDK.
 - **Prompt caching:** Anthropic-specific `cache_control: {"type": "ephemeral"}` annotations. `mark_for_caching()` and `trim_cache_blocks()` manage up to 2 active cache blocks. System prompt is always wrapped as a cacheable content block. Cache blocks placed every `cache_step` calls (default 2).
-- **Pricing:** Per-model dicts for input/output/cache-creation(1.25×)/cache-read(0.1×) costs.
-- **Context windows:** Per-model, all currently 200K.
+- **Pricing:** Catalog input/output/cache-write/cache-read rates, with legacy 1.25× write/0.1× read fallbacks. Haiku 5.5 prices the entire request at 5× above 100K total input tokens (including cache reads/writes).
+- **Context windows:** Per-model; the four current Claude models use 1M tokens, loaded from the reviewed catalog.
 - **MiniMax routing:** Special API key validation for MiniMax models (prefix check).
 - **Error classification:** `anthropic.RateLimitError` → `RATE_LIMIT`, everything else → `TRANSIENT`.
 - **Streaming:** Uses `client.messages.stream()` context manager; event-based iteration when thinking is on (or for local servers) so interleaved thinking/text blocks are handled correctly.
-- **Thinking:** All current models are **adaptive** — `thinking={"type":"adaptive"}` is sent and the model decides depth; no `budget_tokens` is sent. The budget machinery (`DEFAULT_THINKING_BUDGET = 8192`, `CLAUDE_THINKING_BUDGET`, context/max-output clamp) is dormant and only reaches the wire on a non-adaptive "enabled"-mode model (see `_thinking_config()`). Opt-in via `CLAUDE_THINKING_ENABLED=true` (default off). See "Thinking / reasoning controls" below.
-- **max_tokens:** 128,000 per model (`MODEL_MAX_OUTPUT`). Output-128k + prompt-caching beta headers.
-- **Response handling:** Skips `ThinkingBlock` objects (reasoning is streamed to the UI and deliberately never re-enters context), concatenates all `TextBlock`s. Falls back to an error message if no text content.
+- **Thinking:** The latest Fable 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 models use adaptive thinking by default, as do retained Opus 5/Fable 5. `CLAUDE_THINKING_ENABLED=true` requests readable summaries on these models and opts older Claude 4.6 models into thinking. No adaptive budget is sent. Explicit effort uses catalog-supported levels via `extra_body.output_config.effort`; omission keeps server defaults, and `none` clamps to `low` on current models. Unknown IDs gain no inferred thinking/effort capability.
+- **max_tokens:** 128,000 for current models, with per-instance catalog overrides applied to `MODEL_MAX_OUTPUT`. Current models omit sampling parameters and legacy beta headers, even with thinking enabled or a proxy endpoint.
+- **Response handling:** Always iterates stream events, dispatching thinking/text separately; concatenates text blocks only for command parsing. Signed thinking blocks (including empty thinking text) are captured separately for opt-in same-model replay; prefix edits may invalidate newer signatures. No native API tool execution is added.
 
 ### `agents/backends/openai_backend.py` — OpenAI Provider
 
@@ -145,7 +154,7 @@ agents/                          ← repo root
 
 - **`OpenAICompatBackend(LLMBackend)`** — Common implementation for any OpenAI-compatible **chat-completions** endpoint (`POST /v1/chat/completions` with `stream` + `stream_options={"include_usage": true}`).  Client-agnostic: relies only on `client.chat.completions.create(...)`.
 - **Subclass hooks:** `_rate_limit_error_class()`, `_resolve_credentials(base_url)`, `_build_client(api_key, base_url)`, `_extra_create_kwargs()`.  Default builds the `openai` SDK client from `OPENAI_API_KEY`.
-- **Streaming:** iterates chunks; collects `delta.content`, streams `delta.reasoning` / `delta.reasoning_content` to the reasoning hooks (never into the response), accumulates `delta.tool_calls` for post-response logging, and captures the trailing `usage` chunk. Streamed reasoning is also accumulated in `self.last_reasoning` (committed only on a completed stream) so the harness can store it per-turn — the shared base itself never sends reasoning back to the wire (local llama.cpp / vLLM servers keep their existing request format).
+- **Streaming:** iterates chunks; collects `delta.content`, streams `delta.reasoning` / `delta.reasoning_content` to the reasoning hooks (never into the response), accumulates `delta.tool_calls` for post-response logging, and captures the trailing `usage` chunk. Reasoning from finished turns can be saved as model-scoped `reasoning_context` for replay. Generic and local replay is opt-in.
 - **Message formatting:** `_format_messages()` calls the `_assistant_extras(message)` hook for assistant turns — empty by default, overridden by subclasses that need to attach API-specific fields (see `CerebrasBackend`).
 - **Used by:** the `openai` provider when a custom `base_url` is set, and by `CerebrasBackend` / `KimiBackend`.
 
@@ -154,13 +163,17 @@ agents/                          ← repo root
 - **`CerebrasBackend(OpenAICompatBackend)`** — Uses the official `cerebras_cloud_sdk` (`Cerebras` client, `client.chat.completions.create`).  Default base URL `https://api.cerebras.ai`.
 - **Credentials:** `CEREBRAS_API_KEY` env var (placeholder `"local"` for a custom/proxy `base_url` with no key).
 - **Reasoning:** per-model `reasoning_effort` injected via `_extra_create_kwargs()` (`qwen-3.8-27b` → `high`, `gpt-oss-120b` → `medium`); returned separately in `delta.reasoning` and streamed to the UI.
-- **Multi-turn reasoning preservation:** the Cerebras API is stateless — the model's own historical thinking is preserved only when each assistant turn is re-sent with the `reasoning` field the API returned for it. The harness stores each turn's reasoning on the assistant context message (from the backend's `last_reasoning`), and `_assistant_extras()` echoes it back into the request. `clear_thinking` is never sent (omission = preserve, the desired behaviour). Verified live: a follow-up question answered from the model's own past thinking. Trade-off of the always-preserve policy: every subsequent call re-sends the entire accumulated thought trail as input (billed at the full input price — cache reads earn no discount), so long reasoning-heavy sessions consume the 128K context window and the input budget faster than they otherwise would.
+- **Multi-turn reasoning preservation:** the Cerebras API is stateless — the model's own historical thinking is preserved only when each assistant turn is re-sent with the `reasoning` field the API returned for it. The formatter prefers model-scoped `reasoning_context` when present and falls back to the legacy assistant `reasoning` field for compatibility. `clear_thinking` is never sent (omission = preserve, the desired behaviour). Verified live: a follow-up question answered from the model's own past thinking. Trade-off of the always-preserve policy: every subsequent call re-sends the entire accumulated thought trail as input (billed at the full input price — cache reads earn no discount), so long reasoning-heavy sessions consume the 128K context window and the input budget faster than they otherwise would.
 - **Pricing:** `qwen-3.8-27b` $0.99/M in, $1.49/M out; `gpt-oss-120b` $0.35/M in, $0.75/M out.  Cache reads bill at the full input price (Cerebras caching is a latency feature, not a discount), so `cache_read_cost == input_token_cost`.
 - **Context windows:** `qwen-3.8-27b` 128K, `gpt-oss-120b` 131K.  Max output 40K (paid tier) per model.
 
 ### `agents/backends/gemini_backend.py` — Google Gemini Provider
 
 - **`GeminiBackend(LLMBackend)`** — Uses `google-genai` unified SDK.
+- **Recent models:** Bundled catalog registers `gemini-4-carbon`, `gemini-4-neon`, `gemini-helium`, `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.6-flash`, and `gemini-3.5-flash-lite`, with exact 1,048,576-token windows, synchronous 65,536-token caps, reviewed pricing, and per-model effort levels. Deprecated `gemini-4-argon` and non-text endpoints are not registered.
+- **Provider default:** `gemini-4-carbon` (also the backend constructor default, replacing deprecated `gemini-4-argon`).
+- **Gemini 4 / Helium:** GenerateContent streaming; implicit caching only (never creates/references explicit caches), no temperature, 900,000 ms HTTP timeout. Input/thinking/output share the context window; background/continuation long decode is not implemented.
+- **Dated pricing:** Catalog `pricing_schedule` contains ordered `{effective_from: "YYYY-MM-DD", pricing: {...}}` entries with complete validated prices. Metadata loading selects the latest effective price using UTC, consistently for model tables and new backend instances. A user overlay specifying `pricing` without a schedule clears inherited future prices. Carbon changes on 2026-12-01; 3.8/3.6 Flash change on 2027-01-01.
 - **Server-side context caching:** Creates/manages server-side caches with TTL (300s). Caches all messages except the last user message. Charges storage cost upfront. Auto-invalidates and retries on cache errors.
 - **Message translation:** `_translate_messages()` converts to Gemini `Content`/`Part` objects. Maps `"assistant"` → `"model"` role.
 - **Pricing:** Per-model dicts with explicit `cache_read_cost` and `cache_storage_cost_per_hour`.
@@ -181,7 +194,7 @@ How each backend requests thinking, and the ceiling reasoning can consume (reaso
 | Kimi | `reasoning_effort="max"` (K3 accepts only `max`) | Always | 131,072 (`MAX_COMPLETION_TOKENS`) |
 | MiniMax | Bare `thinking={"type":"enabled"}`; the endpoint ignores the parameter for M2.x and always emits thinking | Always (cannot be disabled) | 128,000 (parent fallback) |
 | OpenAI (hosted) / OpenAI-compatible | No thinking parameter; servers that emit reasoning stream `delta.reasoning` / `delta.reasoning_content` to the UI | Server decides | 16,384 (`MAX_COMPLETION_TOKENS`) |
-| Gemini | No thinking parameter | Server decides | 16,384 |
+| Gemini | Catalogued models: `thinking_config.thinking_level`; omitted without `--effort`. Canonical `none` maps to `minimal` where supported, otherwise clamps to `low` | Server default when omitted | 65,536 for bundled Argon/Flash/Lite; legacy models retain 16,384 |
 
 **`--effort` / `-e` flag and the `effort` config key** — one user-facing knob across providers: canonical scale `none, low, medium, high, xhigh, max` (aliases `off`, `mid`, `extra`, `ultra`, …) normalised by `parse_effort()` and clamped per provider by `map_effort()` to the levels each model accepts, so no request 400s. Precedence: flag → `effort` key in `.agent`/`agent_config.yaml` → per-model backend default. Omitted (no flag/key) preserves each backend's existing per-model emission. Sub-agents inherit the effort via the pool.
 
@@ -190,11 +203,12 @@ How each backend requests thinking, and the ceiling reasoning can consume (reaso
 The `tools` subpackage handles all command parsing and execution. It knows nothing about LLM providers, conversation history, or budgets.
 
 - **`__init__.py`** — Public API: re-exports `process_content`, `filter_content`, `terminate_process`, `get_default_shell`, `register_llm`.
-- **`parser.py`** — Command parser. Extracts `Command:` directives and backtick-delimited payloads from LLM output. `process_content()` dispatches to tool functions (`end_session` is resolved there, never dispatched). `filter_content()` trims output when multiple read commands are queued. `strip_end_session()` removes the end_session line + payload (the transcript keeps the full turn so the completion stays extractable).
+- **`parser.py`** — Command parser. Extracts `Command:` directives and backtick-delimited payloads from LLM output. A leading `--description "Short action"` supplies the execution label without changing tool arguments. `process_content()` dispatches to tool functions (`end_session` is resolved there, never dispatched). `filter_content()` trims output when multiple read commands are queued. `strip_end_session()` removes the end_session line + payload (the transcript keeps the full turn so the completion stays extractable).
+- **`default_model.py`** — `set_default_model` tool: validates a global/project backend selection, checks startup routing round-trips, and persists model/provider/base_url using the comment-preserving atomic writer in `config.py`. Does not change the active backend; blocked during planning mode.
 - **`functions.py`** — All tool implementations: file I/O (`read_file`, `write_file`, `append_to_file`), find-and-replace, line-based text operations (code scissors wrappers), AST code manipulation wrappers, shell execution (`run_console_command` with PTY), `stdout`, `summarize`, and all web browser command wrappers.
 - **`codemanipulator.py`** — AST-based Python code manipulation. Uses `ast.NodeTransformer` to read/replace/insert/remove code at dot-separated addresses (e.g. `ClassName.method_name`). Formats output with `black`.
 - **`code_scissors.py`** — Line-based text cutting operations: `insert_before`, `insert_after`, `replace_before`, `replace_after`, `replace_between`.
-- **`findreplace.py`** — Parses SEARCH/REPLACE blocks and performs string replacement.
+- **`findreplace.py`** — Validates SEARCH/REPLACE blocks against an original in-memory snapshot, then applies valid, non-overlapping edits bottom-to-top. The file tool skips failed blocks and reports their errors alongside the diff; the strict string API used by notes raises on any failure.
 - **`web_browser.py`** — Playwright-powered headless browser singleton (web browsing, stealth-hardened). Provides navigation, text/HTML reading, clicking, typing, screenshots, JavaScript execution, and element waiting. All stealth settings are env-only via `_env_config()` (read once per (re)launch, bad values warn to the TTY and fall back — never crash): proxy (`WEB_PROXY` fixed / `WEB_PROXY_FILE` per-navigation round-robin context rebuild), opt-in persistent profile (`WEB_BROWSER_PROFILE`, `launch_persistent_context`), fingerprint hardening (auto real-Chrome UA from the `_CHROME_VERSION` constant, `WEB_USER_AGENT`/`WEB_LOCALE`/`WEB_TIMEZONE` overrides, viewport-at-creation + screen + matching `Accept-Language`, stealth-gated launch args, channel selection with Chrome→bundled-Chromium fallback, vendored `_STEALTH_INIT_JS` applied once per page creation, all gated by `WEB_STEALTH`), and behavioral pacing (`WEB_REQUEST_DELAY`, jittered wait after navigation / before interactive actions; reads of the current page never wait).
 - **`summarize.py`** — LLM-powered file/folder summarization with mtime-based caching. The LLM backend is injected via `register_llm()` (called by `Agent.__init__`).
 
@@ -376,3 +390,39 @@ Optional (install everything with `pip install -e '.[all]'`, or per extra):
 - **`requests`** — HTTP requests, used by image generation (extra: `images`)
 - **`ddgs`** — Web search tool (extra: `search`)
 - **`mcp`** — MCP client tools (extra: `mcp`)
+
+### Reasoning context lifecycle
+
+`LLMBackend.last_reasoning_context` holds only completed native reasoning metadata
+and is reset before each retry. `Agent._iterate()` consumes it immediately and
+stores it as assistant `reasoning_context`, outside text processed by the command
+parser. JSON session persistence retains this metadata; normalization preserves
+it and does not merge turns carrying native reasoning. Backends translate only
+matching model/format metadata into their native wire fields.
+
+`--preserve-reasoning` enables generic OpenAI-compatible `reasoning_content`
+replay (default off); its tri-state CLI override permits saved-session restoration
+or explicit enabling/disabling, and the effective setting propagates to sub-agents.
+Hosted providers use provider-specific replay policies independently of this flag.
+Gemini retains thought-signature part ordering and validates cached prefix identity
+with a digest, preventing same-length context replacement from reusing stale caches.
+
+### `agents/memory.py` — Persistent Folder Memory
+
+- Stores notes, compressed episodes, and raw episode history in
+  `~/.agents/memory/memory.db`, keyed by `folder_hash`.
+- Resolves identity at the Git root, or cwd outside Git. The first memory
+  access during startup saves the legacy `sha256(folder.encode()).hexdigest()`
+  in the root `.agent` YAML file. Existing database keys remain unchanged.
+- Reads the saved hash on later runs, allowing directory moves/renames to
+  retain memory when `.agent` moves with the folder. Parent/global hashes
+  are never inherited; Git subdirectories use the repository root.
+- Uses the atomic, text-preserving config writer to add identity alongside
+  backend settings. Unsafe/invalid/unwritable files are left intact, with
+  a warning and legacy path-hash fallback.
+- `config.py` distinguishes editable `folder_hash` metadata from backend
+  keys. Backend resolution skips identity-only files, while project-setting
+  tools still find them as writable project configs.
+- `tests/test_memory_identity.py` covers first startup, old database reuse,
+  moves with/without Git, subdirectories, config preservation/inheritance,
+  and failure fallbacks.

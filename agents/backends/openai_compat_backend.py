@@ -20,8 +20,8 @@ iterable of chunks with ``choices[0].delta`` (``content`` / ``reasoning`` /
 shared by the OpenAI and Cerebras SDKs (both Stainless-generated).
 
 Reasoning (thinking) tokens are streamed to the UI via the reasoning
-hooks and are never collected into the response text or conversation
-context.  Both ``delta.reasoning`` (Cerebras) and ``delta.reasoning_content``
+hooks and kept separate from response text. Hosted subclasses replay them
+using provider-specific fields; generic/local replay is explicitly opt-in.  Both ``delta.reasoning`` (Cerebras) and ``delta.reasoning_content``
 (vLLM / DeepSeek-style servers) are recognised.
 """
 
@@ -59,6 +59,9 @@ class OpenAICompatBackend(LLMBackend):
     #: that reject it).  Default True — both OpenAI and Cerebras accept it.
     SEND_TEMPERATURE: bool = True
 
+    # Hosted providers override this; generic local replay is opt-in.
+    REASONING_FIELD: str | None = None
+
     def __init__(
         self,
         model: str,
@@ -67,6 +70,7 @@ class OpenAICompatBackend(LLMBackend):
         stream_handler: StreamHandler | None = None,
         temperature: float = 1.0,
         reasoning_effort: str | None = None,
+        preserve_reasoning: bool = False,
         **_kwargs,
     ):
         # super().__init__ sets self.base_url / self.is_local from the
@@ -80,6 +84,7 @@ class OpenAICompatBackend(LLMBackend):
             temperature=temperature,
             reasoning_effort=reasoning_effort,
         )
+        self.preserve_reasoning = preserve_reasoning
         self._rate_limit_exceptions = (self._rate_limit_error_class(),)
         api_key, resolved_base_url = self._resolve_credentials(base_url)
         self._client = self._build_client(api_key, resolved_base_url)
@@ -126,6 +131,9 @@ class OpenAICompatBackend(LLMBackend):
 
     # ── Message format translation ───────────────────────────────────
 
+    # Providers that also support unstructured reasoning on old session turns.
+    USE_ASSISTANT_REASONING_EXTRAS = False
+
     def _assistant_extras(self, message: dict) -> dict:
         """Provider-specific extra fields for assistant messages.
 
@@ -139,7 +147,9 @@ class OpenAICompatBackend(LLMBackend):
         """
         return {}
 
-    def _format_messages(self, system_prompt: str, context: list[dict]) -> list[dict]:
+    def _format_messages(self, system_prompt: str, context: list[dict],
+                         reasoning_field: str | None = None,
+                         model: str | None = None) -> list[dict]:
         """Convert internal message format to OpenAI chat-completions input.
 
         Consecutive same-role messages (produced by harness feedback
@@ -185,10 +195,19 @@ class OpenAICompatBackend(LLMBackend):
             if role in ("user", "assistant", "system"):
                 content = _to_content(parts)
                 if content or role == "system":
-                    entry = {"role": role, "content": content}
-                    if role == "assistant":
-                        entry.update(self._assistant_extras(msg))
-                    messages.append(entry)
+                    message = {"role": role, "content": content}
+                    native = msg.get("reasoning_context")
+                    if role == "assistant" and not native:
+                        message.update(self._assistant_extras(msg))
+                    if (role == "assistant" and reasoning_field
+                            and isinstance(native, dict)
+                            and native.get("format") == "chat_completions"
+                            and native.get("model") == model
+                            and native.get("field") == reasoning_field
+                            and isinstance(native.get("data"), str)
+                            and native["data"]):
+                        message[reasoning_field] = native["data"]
+                    messages.append(message)
             elif role == "tool":
                 text_parts = [p.get("text", "") for p in parts if p.get("type") == "text"]
                 content = "\n".join(t for t in text_parts if t)
@@ -240,7 +259,10 @@ class OpenAICompatBackend(LLMBackend):
         """
         self.call_count += 1
         sh = self.stream_handler
-        messages = self._format_messages(system_prompt, context)
+        field = self.REASONING_FIELD or (
+            "reasoning_content" if getattr(self, "preserve_reasoning", False) else None
+        )
+        messages = self._format_messages(system_prompt, context, field, self.model)
 
         create_kwargs: dict = {
             "model": self.model,
@@ -258,7 +280,8 @@ class OpenAICompatBackend(LLMBackend):
             stream = self._client.chat.completions.create(**create_kwargs)
 
             collected_text = ""
-            reasoning_text = ""
+            collected_reasoning = []
+            finished = False
             usage = None
             reasoning_started = False
             tool_calls: dict[int, dict] = {}
@@ -273,6 +296,8 @@ class OpenAICompatBackend(LLMBackend):
                 choices = getattr(event, "choices", None)
                 if not choices:
                     continue
+                if getattr(choices[0], "finish_reason", None) is not None:
+                    finished = True
                 delta = getattr(choices[0], "delta", None)
                 if delta is None:
                     continue
@@ -301,7 +326,8 @@ class OpenAICompatBackend(LLMBackend):
                     or getattr(delta, "reasoning_content", None)
                 )
                 if reasoning:
-                    reasoning_text += reasoning
+                    if field or self.USE_ASSISTANT_REASONING_EXTRAS:
+                        collected_reasoning.append(reasoning)
                     if not reasoning_started:
                         sh.on_stream_reasoning_start()
                         reasoning_started = True
@@ -318,12 +344,10 @@ class OpenAICompatBackend(LLMBackend):
             if reasoning_started:
                 sh.on_stream_reasoning_end()
 
-            # Only a *completed* stream commits the captured reasoning.
-            # A failed attempt that raises mid-stream leaves
-            # self.last_reasoning untouched (potentially stale, but it is
-            # never consumed: generate_response() propagates the failure
-            # before the agent can attach it to any turn).
-            self.last_reasoning = reasoning_text
+            # Cerebras uses the provider-specific assistant extras on normal
+            # stream exhaustion; generic replay below requires a finish marker.
+            if self.USE_ASSISTANT_REASONING_EXTRAS and collected_text:
+                self.last_reasoning = "".join(collected_reasoning)
 
             for slot in tool_calls.values():
                 self._pending_tool_calls.append((
@@ -331,15 +355,17 @@ class OpenAICompatBackend(LLMBackend):
                     "".join(slot["arguments"]),
                 ))
 
+            if finished and collected_text and collected_reasoning and field:
+                self.last_reasoning_context = {
+                    "format": "chat_completions", "model": self.model,
+                    "field": field, "data": "".join(collected_reasoning),
+                }
             return collected_text, usage
 
         return self._run_with_retries(attempt)
 
-    # ── Public interface ─────────────────────────────────────────────
-
-    def generate_response(self, system_prompt: str, context: list[dict]) -> str:
-        text, usage = self._get_response(system_prompt, context)
-
+    def _record_response_usage(self, result) -> None:
+        _, usage = result
         if usage is not None:
             self.last_input_tokens = getattr(usage, "prompt_tokens", 0) or 0
             self.last_output_tokens = getattr(usage, "completion_tokens", 0) or 0
@@ -348,6 +374,14 @@ class OpenAICompatBackend(LLMBackend):
                 getattr(details, "cached_tokens", 0) or 0
                 if details
                 else 0
+            )
+
+            self.last_usage_input_tokens = self.last_input_tokens
+            self.last_usage_output_tokens = self.last_output_tokens
+            self.last_cache_read_tokens = cache_read
+            self.last_reasoning_tokens = (
+                getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", 0)
+                or getattr(usage, "reasoning_tokens", 0) or 0
             )
 
             self.last_total_context_tokens = (
@@ -367,12 +401,13 @@ class OpenAICompatBackend(LLMBackend):
                 self.last_output_tokens,
                 cache_read_tokens=0,
             )
-        # else: no usage on this call (local OpenAI-compatible servers
-        # that ignore stream_options, lost final chunk, …).  Keep the
-        # last known tracking values untouched: zeroing them makes the
-        # session context appear to collapse to ~0 mid-run and silently
-        # disables the context-usage guard for the rest of the session.
-        # Cost can't be computed without usage, so it isn't accumulated.
+
+    # ── Public interface ─────────────────────────────────────────────
+
+    def generate_response(self, system_prompt: str, context: list[dict]) -> str:
+        self.last_reasoning_context = {}
+        self.last_reasoning = ""
+        text, usage = self._get_response(system_prompt, context)
 
         self._emit_tool_calls()
 

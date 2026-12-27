@@ -18,6 +18,7 @@ from collections import namedtuple
 from PIL import Image, UnidentifiedImageError
 
 from . import functions
+from .outcomes import ToolOutput, succeeded
 
 
 def split_preserving_quotes(s):
@@ -28,12 +29,14 @@ def split_preserving_quotes(s):
     return result
 
 
+_COMMAND_LINE_RE = re.compile(r"^Command: (\S+)[ \t]*(.*)$", re.MULTILINE)
+
+
 def process_slice(content):
     """Extract the first command, its arguments, backtick payload, and remaining content."""
-    command_pattern = r"^Command: (\S+)[ \t]*(.*)$"
     backtick_pattern = r"`````(?:[\w#\+\-]+)?\s*(.*?)`````"
 
-    command_match = re.search(command_pattern, content, re.MULTILINE)
+    command_match = _COMMAND_LINE_RE.search(content)
     if command_match:
         command = command_match.group(1)
         arguments = command_match.group(2)
@@ -66,7 +69,171 @@ def process_slice(content):
         return None, None, None, None
 
 
-CommandInfo = namedtuple('CommandInfo', ['command', 'arguments', 'backtick_content'])
+CommandInfo = namedtuple("CommandInfo", ["command", "arguments", "backtick_content", "description"])
+
+_DESCRIPTION_RE = re.compile(r'^--description[ \t]+"([^"\r\n]*)"(?:[ \t]+|\r?$)')
+
+
+def _split_description(arguments):
+    """Remove the leading harness-only argument without re-tokenizing tool arguments."""
+    match = _DESCRIPTION_RE.match(arguments)
+    if not match:
+        return "", arguments
+    description = " ".join(match.group(1).split())
+    description = "".join(char for char in description if char.isprintable())
+    if len(description) > 100:
+        description = description[:99] + "…"
+    return description, arguments[match.end():]
+
+
+class CommandDisplayFilter:
+    """Omit described directives and payloads from a copy of the stream."""
+
+    _prefix = "Command: "
+    _fence = "`" * 5
+
+    def __init__(self):
+        self._state = "line_start"
+        self._pending = ""
+        self._hide = False
+        self._description = ""
+
+    @property
+    def writing(self):
+        return self._state in {"header", "after_header", "payload"}
+
+    @staticmethod
+    def _describe_header(line):
+        match = _COMMAND_LINE_RE.fullmatch(line)
+        return _split_description(match.group(2))[0] if match else ""
+
+    @property
+    def writing_description(self):
+        if self._state == "header":
+            return self._describe_header(self._pending)
+        return self._description if self.writing else ""
+
+    def _header(self, line):
+        self._description = self._describe_header(line)
+        self._hide = bool(self._description)
+        return "" if self._hide else line
+
+    def feed(self, chunk):
+        text = self._pending + chunk
+        self._pending = ""
+        visible = []
+        while text:
+            if self._state == "line_start":
+                if text.startswith(self._prefix):
+                    self._state = "header"
+                elif self._prefix.startswith(text):
+                    self._pending = text
+                    break
+                else:
+                    self._state = "prose"
+
+            if self._state in {"header", "prose"}:
+                line, newline, text = text.partition("\n")
+                if self._state == "header":
+                    if not newline:
+                        self._pending = line
+                        break
+                    visible.append(self._header(line))
+                    if not self._hide:
+                        visible.append(newline)
+                    self._state = "after_header"
+                else:
+                    visible.extend((line, newline))
+                    if newline:
+                        self._state = "line_start"
+            elif self._state == "after_header":
+                if text.startswith(self._fence):
+                    if not self._hide:
+                        visible.append(self._fence)
+                    text = text[len(self._fence):]
+                    self._state = "payload"
+                elif self._fence.startswith(text):
+                    self._pending = text
+                    break
+                else:
+                    self._state = "line_start"
+            elif self._state == "after_hidden_payload":
+                if text == "\r":
+                    self._pending = text
+                    break
+                if text.startswith(("\r\n", "\n")):
+                    text = text[text.index("\n") + 1:]
+                    self._state = "line_start"
+                else:
+                    self._state = "prose"
+            else:  # Command-like lines inside a payload are data.
+                body, closing, tail = text.partition(self._fence)
+                if closing:
+                    if not self._hide:
+                        visible.extend((body, closing))
+                    self._state = "after_hidden_payload" if self._hide else "prose"
+                    text = tail
+                else:
+                    # The closing fence can straddle chunks.
+                    suffix = len(body) - len(body.rstrip("`"))
+                    if suffix:
+                        self._pending = body[-suffix:]
+                        body = body[:-suffix]
+                    if not self._hide:
+                        visible.append(body)
+                    break
+        return "".join(visible)
+
+    def finish(self):
+        if self._state == "header":
+            return self._header(self._pending)
+        if self._state in {"after_header", "payload"} and self._hide:
+            return ""
+        return self._pending
+
+
+def deduplicate_phase_commands(messages):
+    """Flatten Responses assistant messages, removing cross-phase command echoes.
+
+    Descriptions are display metadata, not part of command identity.
+    Only identical name/arguments/raw-payload triples in different explicit
+    phases of this response are suppressed. Prose and repeats within one phase
+    are retained; callers must not reuse state across responses. Original
+    messages are never mutated (they must be replayed with their phases intact).
+    """
+    seen = {}
+    texts = []
+    payload_re = re.compile(r"\r?\n`````(?:[\w#\+\-]+)?\s*(.*?)`````", re.DOTALL)
+    for message in messages:
+        phase = message.get("phase")
+        text = "".join(
+            part.get("text", "") for part in message.get("content", [])
+            if part.get("type") == "output_text"
+        )
+        removals = []
+        cursor = 0
+        for match in _COMMAND_LINE_RE.finditer(text):
+            if match.start() < cursor:
+                continue  # Command-looking lines inside a tool payload are data.
+            payload = payload_re.match(text, match.end())
+            end = payload.end() if payload else match.end()
+            cursor = end
+            _, arguments = _split_description(match.group(2))
+            key = (
+                match.group(1).lower(), arguments,
+                payload.group(0) if payload else None,
+            )
+            if phase in {"commentary", "final_answer"}:
+                if key in seen and seen[key] != phase:
+                    removals.append((match.start(), end))
+                else:
+                    seen.setdefault(key, phase)
+        for start, end in reversed(removals):
+            text = text[:start] + text[end:]
+        if text:
+            texts.append(text)
+    # A message boundary must not glue a command onto preceding prose.
+    return "\n\n".join(texts)
 
 
 def concise_representation(input_string, max_chars):
@@ -142,10 +309,8 @@ def filter_content(content):
     """Cut output at the final read command or first non-read command after a read command."""
     read_command_encountered = False
     command, arguments, backtick_content, remaining_content = process_slice(content)
-    if command:
-        command = CommandInfo(command, arguments, backtick_content)
-        if command.command in STACKABLE_READ_COMMANDS:  # FIX: was `command == 'read_file'`
-            read_command_encountered = True
+    if command in STACKABLE_READ_COMMANDS:
+        read_command_encountered = True
     previous_remaining_content = remaining_content
     while command:
         command, arguments, backtick_content, remaining_content = process_slice(remaining_content)
@@ -159,7 +324,8 @@ def filter_content(content):
     return content
 
 
-def process_content(content, blocked_commands=None):
+def process_content(content, blocked_commands=None, on_command_status=None, *,
+                    show_commands=False):
     """Parse and execute all commands from LLM output.
 
     An explicit ``end_session`` command is never dispatched: on its own
@@ -169,6 +335,10 @@ def process_content(content, blocked_commands=None):
 
     Args:
         content: The raw LLM output text.
+        on_command_status: Optional callback(label, success), where label is the
+            description or, if omitted, the command name. ``None`` means starting;
+            True/False means complete/failed. Never changes tool output.
+        show_commands: Echo live shell output even for described commands.
         blocked_commands: Optional iterable of command names to reject.
             Blocked commands — including one wrapped in ``deep_read`` —
             return a BLOCKED notice instead of executing.  Used by
@@ -181,12 +351,10 @@ def process_content(content, blocked_commands=None):
     """
     commands = []
     command, arguments, backtick_content, remaining_content = process_slice(content)
-    if command:
-        commands.append(CommandInfo(command, arguments, backtick_content))
     while command:
+        description, arguments = _split_description(arguments)
+        commands.append(CommandInfo(command, arguments, backtick_content, description))
         command, arguments, backtick_content, remaining_content = process_slice(remaining_content)
-        if command:
-            commands.append(CommandInfo(command, arguments, backtick_content))
 
     response = ""
     image_data_tuple_array = []
@@ -209,94 +377,133 @@ def process_content(content, blocked_commands=None):
         return "End.", []
 
     for command in commands:
-        # Planning-mode guard: reject blocked commands, looking through
-        # the deep_read wrapper (otherwise deep_read write_file … would
-        # bypass the guard).
-        blocked_name = command.command
-        if command.command == "deep_read":
-            inner_args = split_preserving_quotes(command.arguments)
-            if inner_args:
-                blocked_name = inner_args[0]
-        if blocked_commands and blocked_name.lower() in blocked_commands:
-            command_response = (
-                f"[BLOCKED: planning mode] {blocked_name.lower()} changes "
-                "state and is not allowed in planning mode. Produce your "
-                "plan as visible text and, when it is ready, ask to "
-                "continue with 'Command: request_approval'.\n"
-            )
-            response += command_response
-            continue
-        if command.command == "view_image":
-            command_response, image_array = _view_images(command.arguments)
-            for image_mediatype_tuple in image_array:
-                image_data_tuple_array.append(image_mediatype_tuple)
-        elif command.command == "create_image":
-            args = split_preserving_quotes(command.arguments)
-            command_response, image_array = _create_image(*args)
-            for image_mediatype_tuple in image_array:
-                image_data_tuple_array.append(image_mediatype_tuple)
-        elif command.command == "view_page":
-            result = _execute_command(command.command, command.arguments, command.backtick_content)
-            if isinstance(result, tuple):
-                command_response, screenshot_path = result
-                if screenshot_path and os.path.exists(screenshot_path):
-                    image_base64, media_type = _load_and_resize_image(screenshot_path)
-                    if media_type:
-                        image_data_tuple_array.append((image_base64, media_type))
-                    else:
-                        # image_base64 contains the error message when media_type is None
-                        command_response = (command_response or "") + f"\n[Screenshot load failed: {image_base64}]"
-                command_response = (command_response or "ok") + "\n"
-            else:
-                command_response = (result or "ok") + "\n"
-        elif command.command == "mcp_call":
-            result = _execute_command(command.command, command.arguments, command.backtick_content)
-            if isinstance(result, tuple):
-                command_response, images = result
-                for image_b64, media_type in (images or []):
-                    if media_type not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
-                        command_response = (command_response or "") + f"\n[Unsupported image type: {media_type}]"
-                        continue
-                    try:
-                        raw = base64.b64decode(image_b64)
-                    except Exception as e:
-                        command_response = (command_response or "") + f"\n[Image decode failed: {e}]"
-                        continue
-                    resized_b64, ok_type = _resize_image_bytes(raw)
-                    if ok_type:
-                        image_data_tuple_array.append((resized_b64, ok_type))
-                    else:
-                        command_response = (command_response or "") + f"\n[Image resize failed: {resized_b64}]"
-                command_response = (command_response or "ok") + "\n"
-            else:
-                command_response = (result or "ok") + "\n"
-        elif command.command == "deep_read":
-            # deep_read wraps another command, bypassing truncation
-            inner_result = _execute_command(
-                command.arguments, None, command.backtick_content, truncate=False
-            )
-            if isinstance(inner_result, tuple):
-                # e.g. view_page returns (text, screenshot_path) — keep
-                # only the text part for the deep_read response.
-                inner_result = inner_result[0] if inner_result else None
-            if not isinstance(inner_result, str):
-                inner_result = str(inner_result) if inner_result is not None else "ok"
-            command_response = (inner_result or "ok") + "\n"
-        else:
-            result = _execute_command(command.command, command.arguments, command.backtick_content)
-            # Defensive: a tool without a dedicated branch that returns a
-            # tuple (e.g. (text, images)) would otherwise crash on
-            # tuple + "\n".  Use the text part only.
-            if isinstance(result, tuple):
-                result = result[0] if result and isinstance(result[0], str) else None
-            command_response = (result or "ok") + "\n"
-            if command.command == "run_console_command":
-                limit = 10000
-                if len(command_response) >= limit:
-                    concise_command_response = concise_representation(command_response, limit)
-                    command_response = f"Truncating command response to {limit} characters...\n" + concise_command_response
-        response += command_response
+        label = command.description or command.command
+        _notify_command_status(on_command_status, label, None)
+        echo_token = functions._echo_shell_output.set(
+            show_commands or not command.description
+        )
+        try:
+            text, images, success = _process_command(command, blocked_commands)
+        except BaseException:
+            _notify_command_status(on_command_status, label, False)
+            raise
+        finally:
+            functions._echo_shell_output.reset(echo_token)
+        _notify_command_status(on_command_status, label, success)
+        response += text
+        image_data_tuple_array.extend(images)
     return reject_prefix + response, image_data_tuple_array
+
+
+def _notify_command_status(callback, label, success):
+    """Display failures must never prevent execution or change its result."""
+    if callback is not None:
+        try:
+            callback(label, success)
+        except Exception:
+            pass
+
+
+def _process_command(command, blocked_commands):
+    """Execute one command, preserving its outcome before text normalisation."""
+    image_data_tuple_array = []
+    # Planning-mode guard: reject blocked commands, looking through
+    # the deep_read wrapper (otherwise deep_read write_file … would
+    # bypass the guard).
+    blocked_name = command.command
+    if command.command == "deep_read":
+        inner_args = split_preserving_quotes(command.arguments)
+        if inner_args:
+            blocked_name = inner_args[0]
+    if blocked_commands and blocked_name.lower() in blocked_commands:
+        command_response = (
+            f"[BLOCKED: planning mode] {blocked_name.lower()} changes "
+            "state and is not allowed in planning mode. Produce your "
+            "plan as visible text and, when it is ready, ask to "
+            "continue with 'Command: request_approval'.\n"
+        )
+        return command_response, [], False
+    success = True
+    if command.command == "view_image":
+        command_response, image_array = _view_images(command.arguments)
+        success = succeeded(command_response)
+        for image_mediatype_tuple in image_array:
+            image_data_tuple_array.append(image_mediatype_tuple)
+    elif command.command == "create_image":
+        args = split_preserving_quotes(command.arguments)
+        command_response, image_array = _create_image(*args)
+        success = succeeded(command_response)
+        for image_mediatype_tuple in image_array:
+            image_data_tuple_array.append(image_mediatype_tuple)
+    elif command.command == "view_page":
+        result = _execute_command(command.command, command.arguments, command.backtick_content)
+        success = succeeded(result)
+        if isinstance(result, tuple):
+            command_response, screenshot_path = result
+            if screenshot_path and os.path.exists(screenshot_path):
+                image_base64, media_type = _load_and_resize_image(screenshot_path)
+                if media_type:
+                    image_data_tuple_array.append((image_base64, media_type))
+                else:
+                    success = False
+                    # image_base64 contains the error message when media_type is None
+                    command_response = (command_response or "") + f"\n[Screenshot load failed: {image_base64}]"
+            command_response = (command_response or "ok") + "\n"
+        else:
+            command_response = (result or "ok") + "\n"
+    elif command.command == "mcp_call":
+        result = _execute_command(command.command, command.arguments, command.backtick_content)
+        success = succeeded(result)
+        if isinstance(result, tuple):
+            command_response, images = result
+            for image_b64, media_type in (images or []):
+                if media_type not in ("image/jpeg", "image/png", "image/gif", "image/webp"):
+                    success = False
+                    command_response = (command_response or "") + f"\n[Unsupported image type: {media_type}]"
+                    continue
+                try:
+                    raw = base64.b64decode(image_b64)
+                except Exception as e:
+                    success = False
+                    command_response = (command_response or "") + f"\n[Image decode failed: {e}]"
+                    continue
+                resized_b64, ok_type = _resize_image_bytes(raw)
+                if ok_type:
+                    image_data_tuple_array.append((resized_b64, ok_type))
+                else:
+                    success = False
+                    command_response = (command_response or "") + f"\n[Image resize failed: {resized_b64}]"
+            command_response = (command_response or "ok") + "\n"
+        else:
+            command_response = (result or "ok") + "\n"
+    elif command.command == "deep_read":
+        # deep_read wraps another command, bypassing truncation
+        inner_result = _execute_command(
+            command.arguments, None, command.backtick_content, truncate=False
+        )
+        success = succeeded(inner_result)
+        if isinstance(inner_result, tuple):
+            # e.g. view_page returns (text, screenshot_path) — keep
+            # only the text part for the deep_read response.
+            inner_result = inner_result[0] if inner_result else None
+        if not isinstance(inner_result, str):
+            inner_result = str(inner_result) if inner_result is not None else "ok"
+        command_response = (inner_result or "ok") + "\n"
+    else:
+        result = _execute_command(command.command, command.arguments, command.backtick_content)
+        # Defensive: a tool without a dedicated branch that returns a
+        # tuple (e.g. (text, images)) would otherwise crash on
+        # tuple + "\n".  Use the text part only.
+        success = succeeded(result)
+        if isinstance(result, tuple):
+            result = result[0] if result and isinstance(result[0], str) else None
+        command_response = (result or "ok") + "\n"
+        if command.command == "run_console_command":
+            limit = 10000
+            if len(command_response) >= limit:
+                concise_command_response = concise_representation(command_response, limit)
+                command_response = f"Truncating command response to {limit} characters...\n" + concise_command_response
+    return command_response, image_data_tuple_array, success
 
 
 # ── Image handling ──────────────────────────────────────────────────
@@ -510,20 +717,21 @@ def _execute_command(command, arguments, backticks, truncate=True):
     try:
         function = getattr(functions, cmd_name)
     except AttributeError:
-        return f"Error: Command not found: {cmd_name}"
+        return ToolOutput(f"Error: Command not found: {cmd_name}", False)
     try:
         result = function(*args) if args else function()
         if result is None:
             return "ok"
         # Handle tuple results (e.g. view_page returns (text, path))
         if isinstance(result, tuple):
-            first = truncate_output(result[0]) if truncate and isinstance(result[0], str) else result[0]
+            first = (ToolOutput(truncate_output(result[0]), succeeded(result))
+                     if truncate and isinstance(result[0], str) else result[0])
             return (first,) + result[1:]
-        if truncate:
-            return truncate_output(result)
+        if isinstance(result, str):
+            return ToolOutput(truncate_output(result) if truncate else result, succeeded(result))
         return result
     except Exception as e:
-        return f"Error executing command: {e}\n {cmd_name}, {arguments}, {backticks}"
+        return ToolOutput(f"Error executing command: {e}\n {cmd_name}, {arguments}, {backticks}", False)
 
 
 def terminate_process():

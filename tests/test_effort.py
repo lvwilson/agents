@@ -279,13 +279,15 @@ class TestThinkingConfigShapes(unittest.TestCase):
         # clamped below max_output.
         from agents.backends.anthropic_backend import AnthropicBackend
         with mock.patch.dict(os.environ, {"CLAUDE_API_KEY": "sk-test",
-                                          "CLAUDE_THINKING_ENABLED": "true"}):
-            with mock.patch("anthropic.Anthropic"):
-                backend = AnthropicBackend(model="claude-fable-5")
+                                          "CLAUDE_THINKING_ENABLED": "true",
+                                          "CLAUDE_THINKING_BUDGET": "999999"}):
+            with mock.patch("anthropic.Anthropic"), mock.patch.object(
+                    AnthropicBackend, "THINKING_MODELS", {"hypothetical-enabled-model"}):
+                backend = AnthropicBackend(model="hypothetical-enabled-model")
         cfg = backend._thinking_config()
         self.assertEqual(cfg["type"], "enabled")
         self.assertLess(cfg["budget_tokens"],
-                        AnthropicBackend.MODEL_MAX_OUTPUT["claude-fable-5"])
+                        128_000)
 
     def test_deepseek_sends_bare_enabled_no_budget(self):
         backend = _make_deepseek()
@@ -478,9 +480,8 @@ class TestAgentPoolEffortPropagation(unittest.TestCase):
         pool.create("helper", "You help.")
         pool.model = model
         pool.effort = effort
-        with mock.patch("subprocess.run") as run_proc:
-            run_proc.return_value = mock.Mock(
-                stdout="ok\n", returncode=0)
+        with mock.patch("agents.agent_pool.subprocess.Popen") as run_proc:
+            run_proc.return_value.__enter__.return_value.communicate.return_value = ("ok", "")
             pool.run("helper", "do a thing", budget=1.0, timeout=5)
         return run_proc.call_args.args[0]
 

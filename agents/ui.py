@@ -11,6 +11,10 @@ import sys
 from dataclasses import dataclass
 
 from rich.console import Console
+from rich.live import Live
+from rich.spinner import Spinner
+from rich.table import Table
+from rich.text import Text
 from rich.panel import Panel
 from rich.rule import Rule
 from rich.theme import Theme
@@ -72,6 +76,22 @@ def safe_console_print(text, style="default", end="\n"):
         _get_console().print(text, style=style, end=end)
     except Exception:
         print(text, file=_get_tty())
+
+
+def print_warning(message, *, end="\n", file=None):
+    """Print literal attention-required feedback in yellow, then flush.
+
+    Explicit streams let standalone CLIs retain their stdout/stderr contract.
+    A fresh console follows the current terminal, including during startup.
+    """
+    out = _get_tty() if file is None else file
+    try:
+        Console(file=out, theme=agent_theme).print(
+            Text(str(message), style="warning"), end=end, soft_wrap=True,
+        )
+    except Exception:
+        print(message, file=out, end=end)
+    out.flush()
 
 
 # ── Formatting helpers ───────────────────────────────────────────────
@@ -295,6 +315,58 @@ def print_summary(cost, steps, elapsed, compute_budget, peak_context_tokens=0,
     )
 
 
+_command_status_live = None
+_command_output_ends_line = True
+
+
+def print_command_status(label, success=None):
+    """Show a running command spinner, replaced by the command outcome."""
+    global _command_status_live, _command_output_ends_line
+    line = Text(f"  → {label}", style="info")
+    if success is None:
+        _command_output_ends_line = True
+        line.append(" ")
+        pending = Table.grid(padding=0)
+        pending.add_row(line, Spinner("dots", style="info"))
+        _command_status_live = Live(
+            pending, console=_get_console(), auto_refresh=True,
+            refresh_per_second=12,
+            redirect_stdout=False, redirect_stderr=False,
+        )
+        _command_status_live.start()
+        # Refresh explicitly: Live.start(refresh=True) skips nested displays.
+        # Finish rendering and flushing before the dispatcher runs the command.
+        _command_status_live.refresh()
+        _command_status_live.console.file.flush()
+        return
+
+    line.append(" ✓" if success else " ✗",
+                style="success" if success else "error")
+    live, _command_status_live = _command_status_live, None
+    if live is None:
+        _get_console().print(line)
+    else:
+        try:
+            if not _command_output_ends_line:
+                live.console.print()
+            live.update(line)
+        finally:
+            live.stop()
+            if not live.console.is_terminal:
+                live.console.print()
+
+
+def _print_command_output(data):
+    """Print shell output above a live command line; report if handled."""
+    global _command_output_ends_line
+    if _command_status_live is None:
+        return False
+    _get_console().print(Text(data), end="", soft_wrap=True)
+    if data:
+        _command_output_ends_line = data.endswith(("\n", "\r"))
+    return True
+
+
 def print_completion_result(completion, success):
     """Display the final completion result in a styled panel."""
     if success:
@@ -380,6 +452,70 @@ def print_interrupt_feedback():
     ))
 
 
+def confirm_dirty_repo(status: str) -> bool:
+    """Require explicit terminal consent to auto-commit pre-existing changes.
+
+    Never consume piped task input. Let Ctrl+C propagate to the CLI's normal
+    interruption handler rather than treating it as an ordinary rejection.
+    """
+    print_warning(
+        f"Warning: {status}\n"
+        "If you continue, the agent will commit ALL existing staged, unstaged, "
+        "and untracked changes together with its own changes at the end of "
+        "the session (ignored files are excluded).\n"
+        "The agent will commit this code as its own, using its model name "
+        "as the Git author, including changes you made before this session.\n"
+        "To keep your work separate, cancel and commit or stash it first. "
+        "Use --nogit to run without automatic commits.",
+    )
+    try:
+        tty_in = open("/dev/tty", "r")
+    except OSError:
+        if not sys.stdin.isatty():
+            print_warning("No interactive terminal available; continuation cancelled.")
+            return False
+        tty_in = sys.stdin
+    try:
+        print_warning("Continue and let the agent commit this code as its own? [y/N] ",
+                      end="")
+        return tty_in.readline().strip().lower() in ("y", "yes")
+    except (EOFError, OSError):
+        return False
+    finally:
+        if tty_in is not sys.stdin:
+            tty_in.close()
+
+
+def confirm_unresolved_model(model: str, base_url: str) -> bool:
+    """Warn before implicit local fallback; only an interactive yes consents.
+
+    Use the controlling terminal so piped task text cannot answer the prompt.
+    If no terminal is available, fail closed without consuming redirected stdin.
+    """
+    print_warning(
+        f"Warning: model {model!r} was not found in the model catalog; "
+        f"automatic resolution was unsuccessful.\n"
+        f"The fallback would send this name to the local server at {base_url!r}.\n"
+        "The server may ignore the requested name; the harness cannot verify "
+        "that it is actually running this model.",
+    )
+    try:
+        tty_in = open("/dev/tty", "r")
+    except OSError:
+        if not sys.stdin.isatty():
+            print_warning("No interactive terminal available; local fallback cancelled.")
+            return False
+        tty_in = sys.stdin
+    try:
+        print_warning("Continue with local fallback? [y/N] ", end="")
+        return tty_in.readline().strip().lower() in ("y", "yes")
+    except (KeyboardInterrupt, EOFError, OSError):
+        return False
+    finally:
+        if tty_in is not sys.stdin:
+            tty_in.close()
+
+
 def get_user_feedback() -> str | None:
     """Prompt the user for feedback input.
 
@@ -392,7 +528,7 @@ def get_user_feedback() -> str | None:
         tty_in = sys.stdin
 
     try:
-        safe_console_print("[bright_yellow]Feedback:[/] ", end="")
+        print_warning("Feedback: ", end="")
         _get_tty().flush()
         line = tty_in.readline()
         if not line:
@@ -410,10 +546,18 @@ def print_sigterm():
     console.print("\n  ⚠  SIGTERM received — terminating subprocess…", style="warning")
 
 
-def print_clipped(clipped_chars, response_text):
+def print_command_stream_text(text, *, show_commands=False):
+    """Apply compact display rules to non-streamed response text."""
+    if not show_commands:
+        display = CommandDisplayFilter()
+        text = display.feed(text) + display.finish()
+    safe_console_print(text, style="stream")
+
+
+def print_clipped(clipped_chars, response_text, *, show_commands=False):
     """Display a clipping notice and the filtered response."""
     console.print(f"\n  ✂  Clipped {clipped_chars} characters from response", style="warning")
-    safe_console_print(response_text, style="stream")
+    print_command_stream_text(response_text, show_commands=show_commands)
 
 
 def create_spinner(message="  ◌  Waiting for response…"):
@@ -425,9 +569,22 @@ def create_spinner(message="  ◌  Waiting for response…"):
     return console.status(message, spinner="dots", spinner_style="bright_cyan")
 
 
+def create_writing_spinner(description):
+    """Create a writing indicator with the action before the animated dots."""
+    if not description:
+        return create_spinner("  ◌  Writing command…")
+    line = Table.grid(padding=(0, 1))
+    line.add_row(
+        Text(f"  {description} — Writing command…"),
+        Spinner("dots", style="bright_cyan"),
+    )
+    return Live(line, console=_get_console(), refresh_per_second=12, transient=True)
+
+
 # ── Stream handler (decouples backends from Rich) ────────────────────
 
 from .llm_backend import StreamHandler
+from .tools.parser import CommandDisplayFilter
 
 
 class RichStreamHandler(StreamHandler):
@@ -438,9 +595,12 @@ class RichStreamHandler(StreamHandler):
     same streaming UX the backends previously hard-coded.
     """
 
-    def __init__(self):
+    def __init__(self, *, show_commands=False):
         super().__init__()
         self._spinner = None
+        self._writing_label = None
+        self._show_commands = show_commands
+        self._command_display = CommandDisplayFilter()
 
     def _stop_spinner(self) -> None:
         """Stop and clear the spinner if it is running."""
@@ -448,23 +608,42 @@ class RichStreamHandler(StreamHandler):
             self._spinner.stop()
             self._spinner = None
 
-    def _start_spinner(self) -> None:
+    def _start_spinner(self, message=None) -> None:
         """Create and start a fresh spinner."""
         self._stop_spinner()
-        self._spinner = create_spinner()
+        self._spinner = create_spinner() if message is None else create_spinner(message)
         self._spinner.start()
 
     def on_stream_start(self) -> None:
         super().on_stream_start()
+        self._command_display = CommandDisplayFilter()
+        self._writing_label = None
         self._start_spinner()
 
     def on_stream_token(self, token: str) -> None:
         super().on_stream_token(token)
-        self._stop_spinner()
-        safe_console_print(token, style="stream", end="")
+        visible = self._command_display.feed(token)
+        label = (self._command_display.writing_description
+                 if self._command_display.writing else None)
+        if label is None or label != self._writing_label:
+            self._stop_spinner()
+        if self._show_commands:
+            visible = token
+        if visible:
+            safe_console_print(visible, style="stream", end="")
+        if label is not None and self._spinner is None:
+            self._spinner = create_writing_spinner(label)
+            self._spinner.start()
+        self._writing_label = label
 
     def on_stream_end(self) -> None:
         self._stop_spinner()
+        if not self._show_commands:
+            remaining = self._command_display.finish()
+            if remaining:
+                safe_console_print(remaining, style="stream", end="")
+        self._command_display = CommandDisplayFilter()
+        self._writing_label = None
 
     # ── Reasoning token streaming ────────────────────────────────────
 
@@ -537,7 +716,8 @@ def prompt_plan_approval() -> PlanDecision | None:
         "Press [error]Ctrl+C[/] to end the session (the plan is saved; "
         "resume with -r).",
         title="[bold bright_yellow]⏸  PLANNING MODE — Awaiting your approval[/]",
-        border_style="bright_yellow",
+        border_style="warning",
+        style="warning",
         padding=(0, 1),
     ))
     try:
@@ -548,7 +728,7 @@ def prompt_plan_approval() -> PlanDecision | None:
     original_handler = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
-        safe_console_print("  Plan approval 👉 ", end="")
+        print_warning("  Plan approval 👉 ", end="")
         _get_tty().flush()
         line = tty_in.readline()
         if not line:

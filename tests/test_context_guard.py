@@ -3,8 +3,8 @@
 Architecture invariant: the system prompt must never contain dynamic
 content (timestamps, working directory, memory).  All per-run context
 lives in a "context guard" block prepended to the first user message.
-Resuming a session must not mutate the restored prefix in any way —
-the new task is appended at the tail and nothing is re-injected.
+Resuming preserves the saved conversation prefix. Older system prompts
+receive only static command syntax guidance when it is missing.
 """
 
 import copy
@@ -208,8 +208,10 @@ class TestResumePayloadPurity(unittest.TestCase):
         self.assertTrue(payloads, "no payload captured on resume")
         system_prompt, context = payloads[0]
 
-        # System prompt must be byte-identical.
-        self.assertEqual(system_prompt, saved_prompt)
+        # Preserve the saved text and add only static syntax guidance.
+        self.assertEqual(system_prompt, saved_prompt + "\n\n" +
+                         agents_module._COMMAND_DESCRIPTION_GUIDANCE)
+        self.assertEqual(resumed.system_prompt, saved_prompt)
 
         # Every message before the appended task must equal the saved
         # prefix exactly — same count, same order, same content.

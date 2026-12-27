@@ -15,62 +15,23 @@ Usage
 
 import argparse
 import os
-import platform
-import re
 import sys
 
 from ..agents import (
     read_configuration,
-    _format_host_for_url,
-    resolve_model,
+    resolve_backend_target,
 )
+from ..commit_review import COMMIT_SYSTEM_PROMPT, request_commit_message
 from ..backends import create_backend
 from ..config import load_agent_config
+from ..ui import confirm_unresolved_model, print_warning
 from ..git_utils import (
     is_git_repo,
     get_all_changed_files,
     get_staged_files,
     get_tracked_modified_files,
-    git_add_and_commit,
-    _run_git,
-)
-
-
-_BACKTICK = "`" * 5
-
-
-def _extract_backtick_block(text: str) -> str | None:
-    """Extract the first 5-backtick-wrapped block from *text*."""
-    match = re.search(rf"{_BACKTICK}([\s\S]*?){_BACKTICK}", text)
-    if match:
-        return match.group(1).strip()
-    return None
-
-
-def _get_agent_author(model: str | None = None) -> tuple[str, str]:
-    """Return (author_name, author_email) matching the agent's identity.
-
-    *model* is the resolved model from the ``-m`` flag; when omitted the
-    identity falls back to LOCAL_MODEL/AGENT_MODEL env vars.
-    """
-    model = model or os.environ.get("LOCAL_MODEL", os.environ.get("AGENT_MODEL", "agent"))
-    hostname = platform.node()
-    return model, f"agent@{hostname}"
-
-
-def _auto_message(files: list[str]) -> str:
-    """Generate a simple commit message from file basenames."""
-    names = [os.path.basename(f) for f in files]
-    if len(names) == 1:
-        return f"update {names[0]}"
-    return f"update {', '.join(names)}"
-
-
-COMMIT_SYSTEM_PROMPT = (
-    "You are a git commit message generator. You receive a unified diff "
-    "and must produce a single, concise commit message on one line. "
-    "Wrap the commit message in five backticks like in the following "
-    f"example.\n{_BACKTICK}Commit message here{_BACKTICK}"
+    review_and_commit,
+    get_agent_author as _get_agent_author,
 )
 
 
@@ -81,129 +42,53 @@ def _generate_commit_message(
     online: bool = False,
     model: str | None = None,
     agent_config: str = "basic_agent.yaml",
-) -> str:
-    """Send the diff to the LLM and extract a commit message.
+) -> tuple[str, str]:
+    """Return the LLM's commit message and the resolved model identifier.
 
-    Falls back to ``_auto_message()`` if the LLM is unavailable or
-    produces no extractable message.
-
-    Parameters
-    ----------
-    model : str or None
-        If provided, the model name to use.  When the name is recognised
-        as an online model the provider is auto-detected and *online* is
-        ignored.  Otherwise the model is treated as local.
+    Use the same configured defaults and routing as the agent CLI. Failures
+    propagate to the caller: never replace an LLM response with a fabricated
+    filename-based message.
     """
     config = read_configuration(agent_config)
     agent_cfg = load_agent_config()
 
-    # Base URL: ``.agent`` file > YAML config.
-    base_url = agent_cfg.get("base_url") or config.get("base_url") or None
-
-    provider_defaults = {
-        "anthropic": "claude-opus-4-6",
-        "openai": "gpt-5.3-codex",
-        "gemini": "gemini-3.1-pro-preview",
-        "kimi": "kimi-k3",
-        "deepseek": "deepseek-v4-pro",
-        "cerebras": "qwen-3.8-27b",
-    }
-
-    # ── Resolve model and provider ──────────────────────────────────
-    if model is not None:
-        # Explicit model via -m: auto-detect provider (shared helper so
-        # this never drifts from the Agent's own resolution).
-        local_host = os.environ.get("LOCAL_LLM_HOST", "localhost")
-        local_port = os.environ.get("LOCAL_LLM_PORT", "8000")
-        detected_provider, local_base_url = resolve_model(
-            model, local_host, local_port
-        )
-        if detected_provider is not None:
-            # Known online model — use the detected provider
-            provider = detected_provider
-        else:
-            # Unknown model name — treat as local
-            provider = (
-                agent_cfg.get("provider")
-                or os.environ.get("AGENT_MODEL_PROVIDER")
-                or config.get("provider")
-                or "anthropic"
-            )
-            base_url = local_base_url
-    elif online:
-        provider = (
-            agent_cfg.get("provider")
-            or os.environ.get("AGENT_MODEL_PROVIDER")
-            or config.get("provider")
-            or "anthropic"
-        )
-        model = (
-            agent_cfg.get("model")
-            or os.environ.get("AGENT_MODEL")
-            or provider_defaults.get(provider, "claude-opus-4-6")
-        )
-    else:
-        model = os.environ.get("LOCAL_MODEL")
-        if not model:
-            return _auto_message(files)
-        local_host = os.environ.get("LOCAL_LLM_HOST", "localhost")
-        local_port = os.environ.get("LOCAL_LLM_PORT", "8000")
-        provider = (
-            agent_cfg.get("provider")
-            or os.environ.get("AGENT_MODEL_PROVIDER")
-            or config.get("provider")
-            or "anthropic"
-        )
-        base_url = f"http://{_format_host_for_url(local_host)}:{local_port}"
-
+    local_host = os.environ.get("LOCAL_LLM_HOST", "localhost")
     try:
-        client = create_backend(
-            provider,
-            model=model,
-            base_url=base_url,
-        )
-    except Exception:
-        return _auto_message(files)
+        local_port = int(os.environ.get("LOCAL_LLM_PORT", "8000"))
+    except (TypeError, ValueError):
+        local_port = 8000
+    provider, model, base_url = resolve_backend_target(
+        confirm_local_fallback=confirm_unresolved_model,
+        model_name=model,
+        cli_online=online,
+        local_model=(None if (model is not None or online)
+                     else os.environ.get("LOCAL_MODEL")),
+        local_host=local_host,
+        local_port=local_port,
+        config_provider=agent_cfg.get("provider") or config.get("provider"),
+        config_model=agent_cfg.get("model"),
+        # Preserve an explicit empty URL from the default-model tool.
+        config_base_url=agent_cfg.get("base_url", config.get("base_url")),
+    )
+    client = create_backend(provider, model=model, base_url=base_url)
 
-    # Truncate diff to avoid overwhelming the context window
-    max_diff = 300_000
-    if len(diff) > max_diff:
-        diff = (
-            diff[:max_diff]
-            + f"\n\n... [diff truncated, {len(diff) - max_diff:,} more chars] ..."
-        )
+    def generate(prompt):
+        context = [
+            {"role": "user", "content": [{"type": "text", "text": prompt}]}
+        ]
+        return client.generate_response(COMMIT_SYSTEM_PROMPT, context)
 
-    file_list = ", ".join(os.path.basename(f) for f in files)
-    fence = "`" * 3
-    user_message = f"Files changed: {file_list}\n\n{fence}\n{diff}\n{fence}"
-
-    context = [
-        {"role": "user", "content": [{"type": "text", "text": user_message}]}
-    ]
-
-    try:
-        response = client.generate_response(COMMIT_SYSTEM_PROMPT, context)
-    except Exception:
-        return _auto_message(files)
-
-    # Extract backtick-wrapped message
-    message = _extract_backtick_block(response)
-    if message:
-        return message.split("\n")[0].strip()
-
-    # Fallback: use the first line of the raw response
-    first_line = response.strip().split("\n")[0].strip()
-    if first_line:
-        return first_line
-
-    return _auto_message(files)
+    message = request_commit_message(generate, diff, files)
+    if not message:
+        raise ValueError("The model returned no usable commit message.")
+    return message, model
 
 
 def main():
     """Parse arguments and perform the commit."""
     parser = argparse.ArgumentParser(
         prog="agent-commit",
-        description="Commit files using the agent's git author identity.",
+        description="Generate a commit message with the LLM and commit as that model.",
     )
 
     mode = parser.add_mutually_exclusive_group()
@@ -221,15 +106,15 @@ def main():
         "-m", "--model",
         type=str,
         default=None,
-        help="Model to use for the commit message. Online models are "
-             "auto-detected (no -o needed). Unknown model names are "
-             "treated as local.",
+        help="Model used to generate the message and as the Git author. Online models are "
+             "auto-detected (no -o needed). Unknown model names "
+             "require confirmation before local fallback; -o/--online disables fallback.",
     )
     parser.add_argument(
         "-o", "--online",
         action="store_true",
         help="Use the online model provider for the commit message "
-             "(ignored when -m specifies an online model).",
+             "(disables local fallback and ignores inherited local settings).",
     )
     parser.add_argument(
         "files",
@@ -243,8 +128,6 @@ def main():
         print("Error: not a git repository.", file=sys.stderr)
         sys.exit(1)
 
-    author_name, author_email = _get_agent_author(args.model)
-
     pre_staged = set(get_staged_files("."))
 
     if args.tracked:
@@ -252,12 +135,12 @@ def main():
             set(get_tracked_modified_files(".")) | pre_staged
         )
         if not files:
-            print("No tracked files with changes to commit.")
+            print_warning("No tracked files with changes to commit.", file=sys.stdout)
             sys.exit(0)
     elif args.all:
         files = get_all_changed_files(".")
         if not files:
-            print("No files to commit.")
+            print_warning("No files to commit.", file=sys.stdout)
             sys.exit(0)
     else:
         if not args.files:
@@ -277,38 +160,28 @@ def main():
             )
             sys.exit(1)
 
-    # Stage files first so we can get the diff
-    # ('--' guards against filenames that start with a dash)
-    _, stderr, rc = _run_git("add", "--", *files, cwd=".")
-    if rc != 0:
-        print(f"git add failed: {stderr}", file=sys.stderr)
+    try:
+        result = review_and_commit(
+            lambda diff, selected: _generate_commit_message(
+                diff, selected, online=args.online, model=args.model
+            ),
+            files=files,
+        )
+    except Exception as exc:
+        print_warning(
+            f"Commit failed: {exc}\n"
+            "No commit was created; changes remain staged.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
-    # Get the staged diff for the LLM (restricted to the target files
-    # so the message isn't polluted by unrelated staged changes)
-    diff, _, _ = _run_git("diff", "--cached", "--", *files, cwd=".")
-
-    # Generate commit message from the diff
-    message = _generate_commit_message(
-        diff, files, online=args.online, model=args.model
-    )
-
-    # Commit (files are already staged)
-    ok, err = git_add_and_commit(
-        message,
-        author_name=author_name,
-        author_email=author_email,
-        files=files,
-    )
-
-    if ok:
-        print(f"Committed {len(files)} file(s) as {author_name} <{author_email}>:")
-        for f in files:
-            print(f"  {f}")
-        print(f'  "{message}"')
-    else:
-        print(f"Commit failed: {err}", file=sys.stderr)
-        sys.exit(1)
+    if not result.message:
+        print_warning("No staged changes to commit.", file=sys.stdout)
+        return
+    print_warning(f"Committed {len(result.files)} file(s) as {result.model} <{result.email}>:", file=sys.stdout)
+    for f in result.files:
+        print_warning(f"  {f}", file=sys.stdout)
+    print_warning(f'  "{result.message}"', file=sys.stdout)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,8 @@ Implements :class:`LLMBackend` using the ``google-genai`` unified SDK.
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import os
 
 from ..llm_backend import (
@@ -16,57 +18,41 @@ from ..llm_backend import (
     RATE_LIMIT,
     TRANSIENT,
     merge_consecutive_messages,
+    map_effort,
 )
 
 
 class GeminiBackend(LLMBackend):
     """Gemini backend with streaming, context caching, and retry logic."""
 
-    MODEL_PRICING: dict[str, dict[str, float]] = {
-        # Pricing per 1M tokens (as of mid-2025, prompts <= 200k tokens)
-        "gemini-3.1-pro-preview": {
-            "input_token_cost": 2.00,
-            "output_token_cost": 12.00,
-            "cache_read_cost": 0.20,
-            "cache_storage_cost_per_hour": 4.50,  # $/1M tokens/hour
-        },
-        "gemini-3.1-pro-preview-customtools": {
-            "input_token_cost": 2.00,
-            "output_token_cost": 12.00,
-            "cache_read_cost": 0.20,
-            "cache_storage_cost_per_hour": 4.50,  # $/1M tokens/hour
-        },
-        "gemini-3-flash-preview": {
-            "input_token_cost": 0.50,
-            "output_token_cost": 3.00,
-            "cache_read_cost": 0.05,
-            "cache_storage_cost_per_hour": 1.00,  # $/1M tokens/hour
-        },
-    }
+    # Reviewed models and pricing are loaded from model_catalog.json.
+    MODEL_PRICING: dict[str, dict[str, float]] = {}
+    MODEL_DISPLAY_NAMES: dict[str, str] = {}
+    MODEL_CONTEXT_WINDOWS: dict[str, int] = {}
 
-    MODEL_DISPLAY_NAMES: dict[str, str] = {
-        "gemini-3.1-pro-preview":  "Gemini 3.1 Pro Preview",
-        "gemini-3-flash-preview":  "Gemini 3 Flash Preview",
-    }
-
-    MODEL_CONTEXT_WINDOWS: dict[str, int] = {
-        "gemini-3.1-pro-preview":             2_000_000,
-        "gemini-3.1-pro-preview-customtools": 2_000_000,
-        "gemini-3-flash-preview":             1_000_000,
-    }
+    # These reviewed Gemini 4 models support implicit caching only and need
+    # longer timeouts for hard prompts. Do not infer capabilities for unknown IDs.
+    IMPLICIT_CACHE_MODELS = frozenset({
+        "gemini-4-argon", "gemini-4-carbon",
+        "gemini-4-neon", "gemini-helium", "gemini-4-hydrogen",
+    })
 
     DEFAULT_CONTEXT_WINDOW: int = 1_000_000
 
     def __init__(
         self,
-        model: str = "gemini-3.1-pro-preview",
+        model: str = "gemini-4-carbon",
         base_url: str | None = None,
         cache_step: int = 2,
         stream_handler: StreamHandler | None = None,
         temperature: float = 1.0,
+        reasoning_effort: str | int | None = None,
         **_kwargs,
     ):
-        super().__init__(model=model, base_url=base_url, stream_handler=stream_handler, temperature=temperature)
+        super().__init__(
+            model=model, base_url=base_url, stream_handler=stream_handler,
+            temperature=temperature, reasoning_effort=reasoning_effort,
+        )
 
         # Lazy import
         from google import genai as _genai
@@ -74,22 +60,28 @@ class GeminiBackend(LLMBackend):
         self._genai = _genai
         self._types = _types
 
+        # Gemini 4 hard prompts may take several minutes (migration guides).
+        http_options = {"timeout": 900_000} if model in self.IMPLICIT_CACHE_MODELS else {}
         api_key = os.getenv("GEMINI_API_KEY")
         if base_url:
             if not api_key:
                 api_key = "local"
             self._client = _genai.Client(
                 api_key=api_key,
-                http_options={"base_url": base_url},
+                http_options={**http_options, "base_url": base_url},
             )
         else:
             if not api_key:
                 raise Exception("GEMINI_API_KEY Environment Variable Unset")
-            self._client = _genai.Client(api_key=api_key)
+            self._client = _genai.Client(
+                api_key=api_key,
+                **({"http_options": http_options} if http_options else {}),
+            )
 
         self.cache_step = cache_step
 
         # Context caching state
+        self._cached_prefix_digest: str | None = None
         self._cache_name: str | None = None       # Server-side cache resource name
         self._cached_msg_count: int = 0            # Number of context messages in the cache
         self._cached_system_prompt: str | None = None  # System prompt stored in cache
@@ -120,6 +112,22 @@ class GeminiBackend(LLMBackend):
             content_parts = msg.get("content", [])
 
             parts = []
+            native = msg.get("reasoning_context") or {}
+            if (role == "model" and native.get("format") == "gemini"
+                    and native.get("model") == self.model
+                    and isinstance(native.get("data"), list)
+                    and any(isinstance(p, dict) and p.get("thought_signature")
+                            for p in native["data"])):
+                # model_validate(dict) treats a base64 signature as literal
+                # UTF-8 bytes. JSON validation uses the SDK's bytes codec.
+                parts = [
+                    types.Part.model_validate_json(json.dumps(part))
+                    for part in native["data"]
+                ]
+                # These are the complete ordered text/thought parts, not
+                # an extra prefix: appending visible text would duplicate it.
+                contents.append(types.Content(role=role, parts=parts))
+                continue
             for part in content_parts:
                 if part.get("type") == "text" and part.get("text"):
                     parts.append(types.Part(text=part["text"]))
@@ -153,6 +161,21 @@ class GeminiBackend(LLMBackend):
             self._cache_name = None
             self._cached_msg_count = 0
             self._cached_system_prompt = None
+            self._cached_prefix_digest = None
+
+    def _prefix_digest(self, context: list[dict]) -> str:
+        """Fingerprint the wire prefix, including native thought signatures."""
+        payload = [
+            content.model_dump(mode="json", exclude_none=True)
+            for content in self._translate_messages(context)
+        ]
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    @property
+    def supports_explicit_caching(self) -> bool:
+        return self.model not in self.IMPLICIT_CACHE_MODELS
 
     def _create_cache(self, system_prompt: str, context: list[dict]) -> bool:
         """Create a server-side cache with the system prompt and context.
@@ -163,7 +186,7 @@ class GeminiBackend(LLMBackend):
 
         Returns True if cache was created successfully, False otherwise.
         """
-        if len(context) < 2:
+        if not self.supports_explicit_caching or len(context) < 2:
             return False
 
         messages_to_cache = context[:-1]
@@ -187,6 +210,7 @@ class GeminiBackend(LLMBackend):
             self._cache_name = cached_content.name
             self._cached_msg_count = len(messages_to_cache)
             self._cached_system_prompt = system_prompt
+            self._cached_prefix_digest = self._prefix_digest(messages_to_cache)
 
             # Charge storage for the full TTL up-front.  Use the
             # API-reported token count when available, otherwise
@@ -195,7 +219,11 @@ class GeminiBackend(LLMBackend):
             token_count = (
                 getattr(usage, "total_token_count", 0) if usage else 0
             ) or self.last_input_tokens
-            self.cost += self._calculate_storage_cost(token_count, self.CACHE_TTL)
+            storage_cost = self._calculate_storage_cost(token_count, self.CACHE_TTL)
+            self.cost += storage_cost
+            # Provisioning happens before _run_with_retries snapshots cost.
+            # Report it independently, including when generation later fails.
+            self._record_cost_only_usage(storage_cost)
 
             return True
         except Exception as e:
@@ -205,6 +233,7 @@ class GeminiBackend(LLMBackend):
             self._cache_name = None
             self._cached_msg_count = 0
             self._cached_system_prompt = None
+            self._cached_prefix_digest = None
             return False
 
     def _is_cache_valid(self, system_prompt: str, context: list[dict]) -> bool:
@@ -218,7 +247,9 @@ class GeminiBackend(LLMBackend):
         # and has grown (new messages appended after the cached portion).
         if len(context) <= self._cached_msg_count:
             return False
-        return True
+        return getattr(self, "_cached_prefix_digest", None) == self._prefix_digest(
+            context[:self._cached_msg_count]
+        )
 
     @staticmethod
     def _is_cache_error(error: Exception) -> bool:
@@ -299,12 +330,14 @@ class GeminiBackend(LLMBackend):
 
         # Determine whether to use or create a cache
         should_create_cache = (
-            not self.is_local
+            self.supports_explicit_caching
+            and not self.is_local
             and self.call_count % self.cache_step == 0
         )
 
         use_cache = False
-        if not self.is_local and self._is_cache_valid(system_prompt, context):
+        if (self.supports_explicit_caching and not self.is_local
+                and self._is_cache_valid(system_prompt, context)):
             use_cache = True
         elif should_create_cache:
             if self._create_cache(system_prompt, context):
@@ -312,21 +345,25 @@ class GeminiBackend(LLMBackend):
 
         def _do_stream(cached):
             """Run one streaming call, optionally using the server cache."""
+            options = {
+                "max_output_tokens": getattr(self, "MODEL_MAX_COMPLETION", {}).get(
+                    self.model, 16384),
+            }
+            if getattr(self, "SEND_TEMPERATURE", True):
+                options["temperature"] = self.temperature
+            levels = getattr(self, "EFFORT_LEVELS", ())
+            if levels and getattr(self, "reasoning_effort", None) is not None:
+                level = map_effort(self.reasoning_effort, levels, levels[0])
+                # Canonical "none" means minimal, not disabled, on models supporting minimal.
+                options["thinking_config"] = types.ThinkingConfig(
+                    thinking_level="minimal" if level == "none" else level)
             if cached:
-                uncached_messages = context[self._cached_msg_count:]
-                contents = self._translate_messages(uncached_messages)
-                config = types.GenerateContentConfig(
-                    cached_content=self._cache_name,
-                    temperature=self.temperature,
-                    max_output_tokens=16384,
-                )
+                contents = self._translate_messages(context[self._cached_msg_count:])
+                options["cached_content"] = self._cache_name
             else:
                 contents = self._translate_messages(context)
-                config = types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=self.temperature,
-                    max_output_tokens=16384,
-                )
+                options["system_instruction"] = system_prompt
+            config = types.GenerateContentConfig(**options)
 
             stream = self._client.models.generate_content_stream(
                 model=self.model,
@@ -336,22 +373,73 @@ class GeminiBackend(LLMBackend):
 
             collected_text = ""
             usage_metadata = None
+            native_parts = []
+            has_signature = False
+            finished = False
+            in_reasoning = False
 
             for chunk in stream:
-                if hasattr(chunk, "usage_metadata") and chunk.usage_metadata:
+                if getattr(chunk, "usage_metadata", None):
                     usage_metadata = chunk.usage_metadata
-                # Native function calls would be silently dropped by the
-                # text-only path below — buffer them for post-response
-                # logging so the user sees the model called a tool.
-                for fc in getattr(chunk, "function_calls", None) or []:
-                    self._pending_tool_calls.append((
-                        getattr(fc, "name", "?") or "?",
-                        str(getattr(fc, "args", "") or ""),
-                    ))
-                if chunk.text:
-                    sh.on_stream_token(chunk.text)
-                    collected_text += chunk.text
+                candidates = getattr(chunk, "candidates", None)
+                if candidates:
+                    # We request one candidate; never mix alternate answers
+                    # or their signatures into the same assistant turn.
+                    candidate = candidates[0]
+                    finish_reason = getattr(candidate, "finish_reason", None)
+                    if finish_reason:
+                        reason = getattr(finish_reason, "value", finish_reason)
+                        finished = reason in {"STOP", "MAX_TOKENS"}
+                    content = getattr(candidate, "content", None)
+                    for part in getattr(content, "parts", None) or []:
+                        text = getattr(part, "text", None)
+                        thought = bool(getattr(part, "thought", False))
+                        signature = getattr(part, "thought_signature", None)
+                        # Preserve boundaries and signature association, even
+                        # for signature-only parts. Never concatenate these.
+                        if text is not None or thought or signature:
+                            native_parts.append(
+                                part.model_dump(mode="json", exclude_none=True)
+                            )
+                            has_signature = has_signature or bool(signature)
+                        fc = getattr(part, "function_call", None)
+                        if fc is not None:
+                            self._pending_tool_calls.append((
+                                getattr(fc, "name", "?") or "?",
+                                str(getattr(fc, "args", "") or ""),
+                            ))
+                        if text:
+                            if thought:
+                                if not in_reasoning:
+                                    sh.on_stream_reasoning_start()
+                                    in_reasoning = True
+                                sh.on_stream_reasoning_token(text)
+                            else:
+                                if in_reasoning:
+                                    sh.on_stream_reasoning_end()
+                                    in_reasoning = False
+                                sh.on_stream_token(text)
+                                collected_text += text
+                elif not hasattr(chunk, "candidates"):
+                    # Legacy lightweight client wrappers may expose only text.
+                    # Real SDK chunks always have candidates; never use their
+                    # convenience .text accessor (it can obscure thoughts).
+                    for fc in getattr(chunk, "function_calls", None) or []:
+                        self._pending_tool_calls.append((
+                            getattr(fc, "name", "?") or "?",
+                            str(getattr(fc, "args", "") or ""),
+                        ))
+                    text = getattr(chunk, "text", None)
+                    if text:
+                        sh.on_stream_token(text)
+                        collected_text += text
 
+            if in_reasoning:
+                sh.on_stream_reasoning_end()
+            if finished and collected_text and has_signature:
+                self.last_reasoning_context = {
+                    "format": "gemini", "model": self.model, "data": native_parts,
+                }
             return collected_text, usage_metadata
 
         def attempt():
@@ -371,11 +459,8 @@ class GeminiBackend(LLMBackend):
 
         return self._run_with_retries(attempt)
 
-    # ── Public interface ─────────────────────────────────────────────
-
-    def generate_response(self, system_prompt: str, context: list[dict]) -> str:
-        text, usage_metadata = self._get_response(system_prompt, context)
-
+    def _record_response_usage(self, result) -> None:
+        _, usage_metadata = result
         if usage_metadata is not None:
             self.last_input_tokens = getattr(usage_metadata, "prompt_token_count", 0) or 0
             self.last_output_tokens = (
@@ -383,12 +468,22 @@ class GeminiBackend(LLMBackend):
                 or getattr(usage_metadata, "response_token_count", 0)
                 or 0
             )
+            self.last_output_tokens += (
+                getattr(usage_metadata, "thoughts_token_count", 0) or 0
+            )
             cache_read = getattr(usage_metadata, "cached_content_token_count", 0) or 0
 
             # prompt_token_count from Gemini already includes cached
             # tokens, so uncached input = total prompt tokens - cached
             # tokens.
             uncached_input = max(0, self.last_input_tokens - cache_read)
+
+            self.last_usage_input_tokens = self.last_input_tokens
+            self.last_usage_output_tokens = self.last_output_tokens
+            self.last_cache_read_tokens = cache_read
+            self.last_reasoning_tokens = (
+                getattr(usage_metadata, "thoughts_token_count", 0) or 0
+            )
 
             self.last_total_context_tokens = self.last_input_tokens + self.last_output_tokens
             self.peak_context_tokens = max(
@@ -406,11 +501,12 @@ class GeminiBackend(LLMBackend):
                 self.last_input_tokens,
                 self.last_output_tokens,
             )
-        # else: no usage on this call — keep the last known tracking
-        # values untouched (zeroing them makes the session context appear
-        # to collapse to ~0 mid-run and silently disables the
-        # context-usage guard for the rest of the session).  Cost can't
-        # be computed without usage, so it isn't accumulated.
+
+    # ── Public interface ─────────────────────────────────────────────
+
+    def generate_response(self, system_prompt: str, context: list[dict]) -> str:
+        self.last_reasoning_context = {}
+        text, usage_metadata = self._get_response(system_prompt, context)
 
         self._emit_tool_calls()
 

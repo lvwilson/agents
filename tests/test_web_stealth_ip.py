@@ -161,7 +161,7 @@ class TestFixedProxy(unittest.TestCase):
                 self.assertEqual(browser.new_context.call_count, 1)
                 # Launch: bundled channel, Phase 2 hardened args.
                 chromium.launch.assert_called_once_with(
-                    headless=True, channel=None,
+                    headless=True, channel=None, handle_sigint=False,
                     args=_expected_launch_args(root=False))
 
 

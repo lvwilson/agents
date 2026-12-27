@@ -88,16 +88,16 @@ class TestAgentPoolCommandLine(unittest.TestCase):
 
     def test_cmd_includes_nogit(self):
         pool = AgentPool()
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.return_value = mock.Mock(stdout="done", returncode=0)
+        with mock.patch("agents.agent_pool.subprocess.Popen") as mock_run:
+            mock_run.return_value.__enter__.return_value.communicate.return_value = ("done", "")
             cmd = self._captured_cmd(pool, mock_run)
         self.assertIn("--nogit", cmd)
 
     def test_known_online_model_propagated(self):
         pool = AgentPool()
         pool.model = "kimi-k3"
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.return_value = mock.Mock(stdout="done", returncode=0)
+        with mock.patch("agents.agent_pool.subprocess.Popen") as mock_run:
+            mock_run.return_value.__enter__.return_value.communicate.return_value = ("done", "")
             cmd = self._captured_cmd(pool, mock_run)
         tail = self._args_after_nogit(cmd)
         self.assertEqual(tail, ["-m", "kimi-k3"])
@@ -107,15 +107,15 @@ class TestAgentPoolCommandLine(unittest.TestCase):
         # not via -m (which would lose custom host/port settings).
         pool = AgentPool()
         pool.model = "my-local-model-9000"
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.return_value = mock.Mock(stdout="done", returncode=0)
+        with mock.patch("agents.agent_pool.subprocess.Popen") as mock_run:
+            mock_run.return_value.__enter__.return_value.communicate.return_value = ("done", "")
             cmd = self._captured_cmd(pool, mock_run)
         self.assertEqual(self._args_after_nogit(cmd), [])
 
     def test_no_model_no_flag(self):
         pool = AgentPool()
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.return_value = mock.Mock(stdout="done", returncode=0)
+        with mock.patch("agents.agent_pool.subprocess.Popen") as mock_run:
+            mock_run.return_value.__enter__.return_value.communicate.return_value = ("done", "")
             cmd = self._captured_cmd(pool, mock_run)
         self.assertEqual(self._args_after_nogit(cmd), [])
 
@@ -231,11 +231,12 @@ class TestCommitCliAuthor(unittest.TestCase):
         self.assertEqual(name, "claude-fable-5")
         self.assertTrue(email.startswith("agent@"))
 
-    def test_env_fallback_preserved(self):
-        with mock.patch.dict(os.environ, {"AGENT_MODEL": "env-model"}, clear=False):
-            os.environ.pop("LOCAL_MODEL", None)
-            name, _ = commit_cli._get_agent_author()
-        self.assertEqual(name, "env-model")
+    def test_resolved_model_wins_over_environment(self):
+        with mock.patch.dict(os.environ, {
+            "AGENT_MODEL": "env-model", "LOCAL_MODEL": "stale-local-model",
+        }):
+            name, _ = commit_cli._get_agent_author("resolved-model")
+        self.assertEqual(name, "resolved-model")
 
 
 class TestDocsNits(unittest.TestCase):
